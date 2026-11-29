@@ -629,6 +629,42 @@ final class AntigravitySessionAdapterTests: XCTestCase {
         XCTAssertEqual(try adapter.extractMetadata(fileURL: url).title, "Conversation 6529ee47…")
     }
 
+    func testThePlaceholderTitleIsMarkedAsSuch() throws {
+        let url = try writeConversation(steps: [AntigravityDBFixture.Step(idx: 0, type: 15, payload: nil)])
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertTrue(summary.hasPlaceholderTitle)
+        XCTAssertEqual(
+            SessionSummary.placeholderTitle(provider: .antigravity, sessionID: conversationID), summary.title
+        )
+        // A row read back from the index answers the same way.
+        let stored = SessionSummary(provider: .antigravity, sessionID: conversationID, title: summary.title,
+                                    sourcePath: url.path)
+        XCTAssertTrue(stored.hasPlaceholderTitle)
+        XCTAssertFalse(stored.withTitle("Real title").hasPlaceholderTitle)
+        XCTAssertNil(SessionSummary.placeholderTitle(provider: .codex, sessionID: conversationID))
+    }
+
+    /// agy CLI builds that stopped attributing `history.jsonl` lines still
+    /// record the workspace URI on some user steps: field 19 → 12 → 12.
+    func testACLIConversationTakesItsWorkspaceFromTheUserStep() throws {
+        typealias P = AntigravityProtoFixture
+        var payload = P.varintField(1, 14)
+        payload += P.message(19, P.string(2, "Fix the flaky test")
+            + P.message(12, P.message(1, P.string(3, "/Users/example/.gemini/scratch"))
+                + P.string(12, "file:///Users/example/my%20proj")))
+        let url = try writeConversation(surface: "antigravity-cli", steps: [
+            AntigravityDBFixture.Step(idx: 0, type: 14, payload: Data(payload))
+        ])
+        // History lines without a conversation id cannot be attributed.
+        try writeHistory([
+            #"{"display":"/model","timestamp":1780000000000,"type":"slash_command","workspace":"/Users/example/elsewhere"}"#
+        ])
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertEqual(summary.projectDir, "/Users/example/my proj")
+        XCTAssertEqual(summary.title, "Fix the flaky test")
+        XCTAssertNil(AntigravitySessionAdapter.workspace(inStepPayload: P.userStepPayload("no uri")))
+    }
+
     // MARK: - Transcript
 
     func testTranscriptMapsStepTypesToRolesAndLabelsUnknownOnes() throws {

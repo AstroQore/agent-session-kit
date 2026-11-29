@@ -24,8 +24,10 @@ own mapping as an extension in its own module.
 ├── Cargo.toml                          # Cargo workspace root
 ├── RELEASING.md                        # semver policy + how a tag is cut
 ├── contracts/                          # Facts both lanes are tested against
-│   └── storage/
-│       └── session-index-v5.sql        # Canonical index DDL + user_version
+│   ├── storage/
+│   │   └── session-index-v5.sql        # Canonical index DDL + user_version
+│   └── providers/
+│       └── session-providers.json      # Provider/harness keys, resume, id charsets
 ├── implementations/rust/
 │   └── crates/
 │       └── agent-session-core/         # macOS / Linux / Windows, read-only
@@ -39,7 +41,11 @@ own mapping as an extension in its own module.
 │   │   │   ├── SessionModels.swift     # SessionProvider, SessionSummary, transcripts, delete plans
 │   │   │   ├── SessionParsing.swift    # Provider-agnostic, total parsing primitives
 │   │   │   ├── SessionProviderAdapter.swift  # The protocol + the registry
-│   │   │   ├── {Claude,ClaudeCowork,Codex,Grok,Cursor,Gemini,Antigravity,GrokBot,Muse,Devin,MistralVibe,MuseAgent}SessionAdapter.swift
+│   │   │   ├── {Claude,ClaudeCowork,Codex,Grok,Cursor,Gemini,Antigravity,GrokBot,Muse,Devin,MistralVibe,MuseAgent,DeepSeekHarness,OpenCode,WorkBuddy}SessionAdapter.swift
+│   │   │   ├── CursorAgentTranscript.swift, CursorPromptEnvelope.swift  # Cursor's agent-transcripts store
+│   │   │   ├── MistralVibeUnifiedStore.swift     # Vibe 3.1's unified/<id>/ store
+│   │   │   ├── SessionTokenUsage.swift           # SessionUsageReporting (per-reply usage)
+│   │   │   ├── SessionStoreLocator.swift         # Row locators (<db>/<session id>)
 │   │   │   ├── CodexTitleHydrator.swift          # Titles from Codex's side index
 │   │   │   ├── AntigravityConversationIndex.swift
 │   │   │   ├── LiveSQLiteReader.swift            # Read a store another process holds open
@@ -168,7 +174,10 @@ listing, leases running sessions, nests sub-agent sessions inside the parent's
 directory, and sweeps worktrees no listed session resumes into. Muse (the
 desktop app, not Muse Code) is Grok Bot's case again: its conversation cache
 is owned and rewritten by the running app, and the conversations themselves
-live on Meta's servers. Removing from
+live on Meta's servers. DeepSeek Harness keeps a `session.lock` inside each
+session directory and its forks replay a parent's events; OpenCode is Devin's
+case (rows in one live database); WorkBuddy's apps own their database and
+logs. Removing from
 underneath a live SQLite handle is how a store gets corrupted rather than
 emptied. Do not "fix" that.
 

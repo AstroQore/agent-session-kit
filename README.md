@@ -107,11 +107,14 @@ directory it should read.
 | Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` | ✅ | ⚠️ newer vintages only | ✅ |
 | AntiGravity | `~/.gemini/antigravity{,-cli,-ide}/conversations/*.db` | ✅ | ✅ | ❌ live WAL handles |
 | Grok Build | `~/.grok/sessions/**`, `~/.grok/archived_sessions` | ✅ | ✅ | ✅ |
-| Cursor | `~/.cursor/chats/**/store.db` | ✅ | ⚠️ when a turn recorded one | ❌ store stays open |
+| Cursor | `~/.cursor/chats/**/store.db`; since 2026-10 `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` | ✅ | ⚠️ stores only, when a turn recorded one; transcripts record none | ❌ store stays open |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence` | ✅ | ❌ the run happens server-side | ❌ a cloud cache |
 | Muse Code | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl` | ✅ | ✅ | ❌ the CLI indexes and locks it |
 | Devin | `~/.local/share/devin/cli/sessions.db` — one database, a row per session | ✅ | ✅ | ❌ rows in a live database |
-| Mistral Vibe | `~/.vibe/logs/session/session_*/{meta.json,messages.jsonl}` | ✅ | ✅ | ❌ the CLI indexes and leases it |
+| Mistral Vibe | `~/.vibe/logs/session/session_*/{meta.json,messages.jsonl}`; 3.1's `~/.vibe/logs/session/unified/<id>/` | ✅ | ⚠️ unified sessions only with a `meta.json` | ❌ the CLI indexes and leases it |
+| DeepSeek Harness | `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` | ✅ | ✅ | ❌ `session.lock`; forks replay a parent |
+| OpenCode | `~/.local/share/opencode/opencode.db` — one database, a row per session | ✅ | ✅ | ❌ rows in a live database |
+| WorkBuddy, CodeBuddy Code | `~/.workbuddy{,-ai}/workbuddy.db` rows; `~/.{workbuddy,workbuddy-ai,codebuddy}/projects/**/<id>.jsonl` | ⚠️ rows list without a transcript; the JSONL reading is unverified | ⚠️ | ❌ the app owns the store |
 | Muse | `~/Library/Caches/ConversationCache/hatch-*.json` | ⚠️ only what the client cached | ❌ the run happens server-side | ❌ a cloud cache |
 
 Where a ⚠️ appears the log genuinely does not carry the value — an aborted
@@ -133,7 +136,7 @@ with the consumer `Meta AI.app`, which is built from the same code: only the
 `hatch-*.json` files are Muse's, and the UUID-named ones beside them are never
 listed.
 
-Eight providers are listed and readable but never deletable, because another
+Eleven providers are listed and readable but never deletable, because another
 running app — or, for Grok Bot and Muse, a server — owns the store.
 `SessionProvider.supportsDeletion` says so up front, and the adapters fail
 closed with `SessionDeleteError.providerIsReadOnly`.
@@ -148,7 +151,26 @@ compaction re-roots the system prefix, retries add siblings, sub-agents grow
 trees of their own — and the transcript is the one chain from
 `sessions.main_chain_id` back to its root. Sessions Devin marks `hidden` (its
 own helper agents' runs) are not listed. Mistral Vibe's sub-agent sessions
-nest inside their parent's directory and are not listed either.
+nest inside their parent's directory and are not listed either; in Vibe
+3.1's unified store a sub-agent is a session of its own and is listed, as are
+OpenCode's child sessions and DeepSeek Harness's delegations, each marked
+`subagent:<parent id>` in `providerVariant` (`SessionSummary.parentSessionID`).
+OpenCode keeps every session in one database like Devin, addressed the same
+way (`…/opencode.db/<session id>`).
+
+What each new store cannot answer: Cursor's agent transcripts record no
+model, no token usage, and no tool results, and their project directory comes
+only from the project's `.workspace-trusted` marker (the folder name is a
+lossy slug). Vibe's unified store names a model alias, not a model id, unless
+a `meta.json` sits beside it, and keeps only a running usage total. DeepSeek
+Harness and OpenCode record per-reply usage (`SessionUsageReporting`).
+WorkBuddy's database lists sessions but holds no transcript; its JSONL reader
+follows the documented item shapes and has not been checked against a real
+log.
+
+`SessionSummary.hasPlaceholderTitle` says when a title is the adapter's
+stand-in (`Conversation 6529ee47…`, `Agent ef677032…`) rather than anything
+the session recorded.
 
 ## Usage
 
@@ -188,7 +210,8 @@ let hits = try await service.search("sqlite migration", harnesses: [.codex, .cla
 The index is incremental: a session is re-read only when its adapter's
 `changeFingerprint` has moved — for a file, nanosecond mtime plus size with a
 WAL sibling folded in; for Mistral Vibe, `messages.jsonl` and `meta.json`
-together; for a Devin session, its own row and node counters. A host that wraps
+together (a unified session: `CURRENT`, `meta.json`, and its journal); for a
+Devin or OpenCode session, its own row and message counters. A host that wraps
 an adapter should forward `changeFingerprint`; one that does not still indexes
 Devin, only at the coarser granularity of the whole database. Full-text
 search uses an FTS5 `trigram` tokenizer, the only built-in one that matches
@@ -378,7 +401,10 @@ table goes through `ArgvSanitizer`.
 | Gemini CLI | — | `~/.gemini/tmp/*/chats` |
 | Muse Code | — | `~/.local/share/muse/sessions/**/session.jsonl` |
 | Devin | — | `~/.local/share/devin/cli/sessions.db` (WAL) |
-| Mistral Vibe | — | `~/.vibe/logs/session/session_*/messages.jsonl` + `meta.json` |
+| Mistral Vibe | — | `~/.vibe/logs/session/session_*/messages.jsonl` + `meta.json`, `unified/<id>/` |
+| DeepSeek Harness | — | `~/.dsh/sessions/**/session*.jsonl[.zstd]` |
+| OpenCode | — | `~/.local/share/opencode/opencode.db` (WAL) |
+| WorkBuddy, CodeBuddy Code | — | `~/.workbuddy{,-ai}/workbuddy.db`, `~/.{workbuddy,workbuddy-ai,codebuddy}/projects` |
 | Muse | — | `~/Library/Caches/ConversationCache/hatch-*.json` |
 | AntiGravity | ✅ `AntigravityLiveAdapter` | `~/.gemini/antigravity{-cli,}/conversations/*.db`; state from the SQL columns plus a shallow `step_payload` decode; liveness via `presence/<id>.lock` |
 | Cursor | ✅ `CursorLiveAdapter` | `~/.cursor/chats/**/store.db` + `~/.cursor/projects/<slug>/agent-transcripts`; liveness via `cursor-agent-worker-*.pid` and the store's WAL |

@@ -1,0 +1,205 @@
+{
+  "_comment": [
+    "Session providers and harnesses, as both implementation lanes must name them.",
+    "Raw values are storage keys (index rows, host caches): never rename one.",
+    "resume: the command with {id} substituted, null when the provider has none;",
+    "antigravity's command applies only to its 'cli' variant.",
+    "sessionIDCharset: 'uuid' = [0-9A-Fa-f-], 'loose' = [A-Za-z0-9._-]; max 200 characters.",
+    "placeholderTitle: the stand-in an adapter writes for an untitled session,",
+    "{id8} = the first 8 characters of the id's first '-'-separated segment.",
+    "subagentVariantPrefix: provider_variant prefix naming a sub-agent's parent session."
+  ],
+  "subagentVariantPrefix": "subagent:",
+  "harnesses": [
+    {
+      "rawValue": "codex",
+      "displayName": "Codex"
+    },
+    {
+      "rawValue": "chatgptWork",
+      "displayName": "ChatGPT Work"
+    },
+    {
+      "rawValue": "claudeCode",
+      "displayName": "Claude Code"
+    },
+    {
+      "rawValue": "claudeCowork",
+      "displayName": "Claude Cowork"
+    },
+    {
+      "rawValue": "geminiCLI",
+      "displayName": "Gemini CLI"
+    },
+    {
+      "rawValue": "antigravity",
+      "displayName": "AntiGravity"
+    },
+    {
+      "rawValue": "grokBuild",
+      "displayName": "Grok Build"
+    },
+    {
+      "rawValue": "cursor",
+      "displayName": "Cursor"
+    },
+    {
+      "rawValue": "grokBot",
+      "displayName": "Grok Bot"
+    },
+    {
+      "rawValue": "museCode",
+      "displayName": "Muse Code"
+    },
+    {
+      "rawValue": "museAgent",
+      "displayName": "Muse"
+    },
+    {
+      "rawValue": "devin",
+      "displayName": "Devin"
+    },
+    {
+      "rawValue": "mistralVibe",
+      "displayName": "Mistral Vibe"
+    },
+    {
+      "rawValue": "deepSeekHarness",
+      "displayName": "DeepSeek Harness"
+    },
+    {
+      "rawValue": "openCode",
+      "displayName": "OpenCode"
+    },
+    {
+      "rawValue": "workBuddy",
+      "displayName": "WorkBuddy"
+    },
+    {
+      "rawValue": "codeBuddy",
+      "displayName": "CodeBuddy Code"
+    }
+  ],
+  "providers": [
+    {
+      "rawValue": "claude",
+      "defaultHarness": "claudeCode",
+      "supportsDeletion": true,
+      "resume": "claude --resume {id}",
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "claudeCowork",
+      "defaultHarness": "claudeCowork",
+      "supportsDeletion": false,
+      "resume": null,
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "codex",
+      "defaultHarness": "codex",
+      "supportsDeletion": true,
+      "resume": "codex resume {id}",
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "grok",
+      "defaultHarness": "grokBuild",
+      "supportsDeletion": true,
+      "resume": "grok --resume {id}",
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "cursor",
+      "defaultHarness": "cursor",
+      "supportsDeletion": false,
+      "resume": null,
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": "Agent {id8}…"
+    },
+    {
+      "rawValue": "gemini",
+      "defaultHarness": "geminiCLI",
+      "supportsDeletion": true,
+      "resume": "gemini --resume {id}",
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "antigravity",
+      "defaultHarness": "antigravity",
+      "supportsDeletion": false,
+      "resume": "agy --conversation {id}",
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": "Conversation {id8}…"
+    },
+    {
+      "rawValue": "grokBot",
+      "defaultHarness": "grokBot",
+      "supportsDeletion": false,
+      "resume": null,
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "muse",
+      "defaultHarness": "museCode",
+      "supportsDeletion": false,
+      "resume": "muse resume {id}",
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "devin",
+      "defaultHarness": "devin",
+      "supportsDeletion": false,
+      "resume": "devin --resume {id}",
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "mistralVibe",
+      "defaultHarness": "mistralVibe",
+      "supportsDeletion": false,
+      "resume": "vibe --resume {id}",
+      "sessionIDCharset": "uuid",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "museAgent",
+      "defaultHarness": "museAgent",
+      "supportsDeletion": false,
+      "resume": null,
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "deepSeekHarness",
+      "defaultHarness": "deepSeekHarness",
+      "supportsDeletion": false,
+      "resume": null,
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "openCode",
+      "defaultHarness": "openCode",
+      "supportsDeletion": false,
+      "resume": "opencode --session {id}",
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    },
+    {
+      "rawValue": "workBuddy",
+      "defaultHarness": "workBuddy",
+      "supportsDeletion": false,
+      "resume": null,
+      "sessionIDCharset": "loose",
+      "placeholderTitle": null
+    }
+  ]
+}

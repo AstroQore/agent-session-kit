@@ -26,11 +26,21 @@ import Foundation
 /// holds lease files and `.session_index.json` is Vibe's listing cache —
 /// neither is a session.
 ///
+/// **Vibe 3.1's unified store** sits beside the legacy directories, at
+/// `unified/<session id>/`, and lists under the same provider. Its session
+/// file is the directory's `CURRENT` pointer; see `MistralVibeUnifiedStore`
+/// for the layout. Unlike the legacy layout, a sub-agent there is a session
+/// directory of its own with a `parent_session_id`, so it is listed, marked
+/// `subagent:<parent id>` in `providerVariant`. A store whose `store_format`
+/// this build does not know still lists (from `meta.json` and file dates);
+/// its transcript throws `SessionParseError.unsupportedVersion` rather than
+/// guess at the layout.
+///
 /// Read-only: Vibe caches its listing in `.session_index.json`, leases a
 /// running session under `active/`, nests sub-agent sessions inside the
 /// parent's directory, and sweeps worktrees that no listed session resumes
 /// into — a session removed underneath it can cost the user a worktree.
-public struct MistralVibeSessionAdapter: SessionProviderAdapter {
+public struct MistralVibeSessionAdapter: SessionProviderAdapter, SessionUsageReporting {
     public let provider: SessionProvider = .mistralVibe
 
     public init() {}
@@ -57,6 +67,41 @@ public struct MistralVibeSessionAdapter: SessionProviderAdapter {
 
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
         roots(homeDirectory: homeDirectory).flatMap { root -> [URL] in
+            legacySessionFiles(root: root) + MistralVibeUnifiedStore.discover(root: root)
+        }
+    }
+
+    private func legacySessionFiles(root: URL) -> [URL] {
+        let unifiedIDs = Set(MistralVibeUnifiedStore.discover(root: root).map {
+            $0.deletingLastPathComponent().lastPathComponent.lowercased()
+        })
+        return rawLegacySessionFiles(root: root).filter { messages in
+            // A session Vibe carried over to the unified store is listed
+            // from there, once.
+            guard !unifiedIDs.isEmpty else { return true }
+            let suffix = String(messages.deletingLastPathComponent().lastPathComponent.suffix(8)).lowercased()
+            guard unifiedIDs.contains(where: { $0.hasPrefix(suffix) }),
+                  let id = (try? Self.metadata(forMessages: messages)).flatMap({ SessionParsing.string($0["session_id"]) })
+            else { return true }
+            return !unifiedIDs.contains(id.lowercased())
+        }
+    }
+
+    /// Whether a legacy session's id now has a unified-store directory.
+    static func legacySessionMovedToUnified(messages: URL) -> Bool {
+        guard messages.lastPathComponent == messagesFileName,
+              let id = (try? metadata(forMessages: messages)).flatMap({ SessionParsing.string($0["session_id"]) }),
+              MistralVibeUnifiedStore.isUsableSessionID(id)
+        else { return false }
+        let root = messages.deletingLastPathComponent().deletingLastPathComponent()
+        let current = root.appendingPathComponent(MistralVibeUnifiedStore.directoryName, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent(MistralVibeUnifiedStore.currentFileName)
+        return MistralVibeUnifiedStore.isSafe(current)
+    }
+
+    private func rawLegacySessionFiles(root: URL) -> [URL] {
+        [root].flatMap { root -> [URL] in
             guard let children = try? FileManager.default.contentsOfDirectory(
                 at: root,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -91,6 +136,9 @@ public struct MistralVibeSessionAdapter: SessionProviderAdapter {
     /// `messages.jsonl` with `meta.json` folded in: a turn moves the first, a
     /// rename, a model switch, or a generated title moves only the second.
     public func changeFingerprint(fileURL: URL) -> SessionChangeFingerprint? {
+        if MistralVibeUnifiedStore.isCurrentFile(fileURL) {
+            return MistralVibeUnifiedStore.changeFingerprint(current: fileURL)
+        }
         guard let messages = SessionChangeFingerprint.file(at: fileURL) else { return nil }
         return messages.folding(SessionChangeFingerprint.file(at: Self.metadataURL(forMessages: fileURL)))
     }
@@ -98,6 +146,9 @@ public struct MistralVibeSessionAdapter: SessionProviderAdapter {
     // MARK: - Metadata
 
     public func extractMetadata(fileURL: URL) throws -> SessionSummary {
+        if MistralVibeUnifiedStore.isCurrentFile(fileURL) {
+            return try MistralVibeUnifiedStore.summary(current: fileURL)
+        }
         guard fileURL.lastPathComponent == Self.messagesFileName else {
             throw SessionParseError.invalidFormat("\(fileURL.lastPathComponent): not a messages log")
         }
@@ -196,6 +247,9 @@ public struct MistralVibeSessionAdapter: SessionProviderAdapter {
     // MARK: - Transcript
 
     public func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
+        if MistralVibeUnifiedStore.isCurrentFile(fileURL) {
+            return try MistralVibeUnifiedStore.transcript(current: fileURL, range: range)
+        }
         var messages: [SessionMessage] = []
         func append(_ role: SessionRole, _ text: String) {
             guard !text.isEmpty else { return }
@@ -239,6 +293,17 @@ public struct MistralVibeSessionAdapter: SessionProviderAdapter {
         let arguments = SessionParsing.firstString(function?["arguments"], call["arguments"])
             .map { SessionParsing.truncate($0, limit: 4_000) }
         return arguments.map { "[Tool: \(name)]\n\($0)" } ?? "[Tool: \(name)]"
+    }
+
+    // MARK: - Usage
+
+    /// The unified store's running session total (one record, marked
+    /// `isSessionTotal`). The legacy layout's `meta.json` totals are read by
+    /// hosts directly and are not repeated here, so a legacy session answers
+    /// `[]`.
+    public func tokenUsage(fileURL: URL) throws -> [SessionTokenUsage] {
+        guard MistralVibeUnifiedStore.isCurrentFile(fileURL) else { return [] }
+        return try MistralVibeUnifiedStore.tokenUsage(current: fileURL)
     }
 
     // MARK: - Deletion

@@ -1,8 +1,23 @@
 import Foundation
 import SQLite3
 
-/// Cursor agent sessions: one SQLite store per conversation at
-/// `~/.cursor/chats/<workspace-hash>/<agent-id>/store.db`.
+/// Cursor agent sessions, in two stores that one `SessionProvider.cursor`
+/// lists together:
+///
+/// - `~/.cursor/chats/<workspace-hash>/<agent-id>/store.db` — one SQLite
+///   store per conversation, described below. Cursor wrote these until
+///   2026-10 and no longer creates new ones.
+/// - `~/.cursor/projects/<cwd slug>/agent-transcripts/<agent-id>/<agent-id>.jsonl`
+///   — the agent transcript, where every conversation since lands. See
+///   `CursorAgentTranscript` for the format.
+///
+/// **One id, one row.** A conversation from before the move has both files
+/// under the same agent id; the store is the richer of the two (workspace,
+/// model, the blob graph), so discovery lists the store and skips the
+/// transcript of the same id. A transcript whose id has no store is listed
+/// on its own.
+///
+/// The store layout:
 ///
 /// The store has two tables and no schema anyone published:
 ///
@@ -33,13 +48,26 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     public init() {}
 
     public func roots(homeDirectory: String) -> [URL] {
-        [URL(fileURLWithPath: homeDirectory).appendingPathComponent(".cursor/chats")]
+        let home = URL(fileURLWithPath: homeDirectory)
+        return [
+            home.appendingPathComponent(Self.chatsDirectory, isDirectory: true),
+            home.appendingPathComponent(CursorAgentTranscript.projectsDirectory, isDirectory: true)
+        ]
     }
 
+    static let chatsDirectory = ".cursor/chats"
+
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
-        roots(homeDirectory: homeDirectory).flatMap { root in
-            SessionParsing.collectFiles(under: root) { $0.lastPathComponent == Self.storeFileName }
-        }
+        let home = URL(fileURLWithPath: homeDirectory)
+        let stores = SessionParsing.collectFiles(
+            under: home.appendingPathComponent(Self.chatsDirectory, isDirectory: true)
+        ) { $0.lastPathComponent == Self.storeFileName }
+        // `chats/<hash>/<agent id>/store.db`: the directory is the agent id.
+        let storeIDs = Set(stores.map { $0.deletingLastPathComponent().lastPathComponent.lowercased() })
+        let transcripts = CursorAgentTranscript.discover(
+            projectsRoot: home.appendingPathComponent(CursorAgentTranscript.projectsDirectory, isDirectory: true)
+        ).filter { !storeIDs.contains(CursorAgentTranscript.agentID(of: $0).lowercased()) }
+        return stores + transcripts
     }
 
     static let storeFileName = "store.db"
@@ -58,6 +86,9 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     // MARK: - Metadata
 
     public func extractMetadata(fileURL: URL) throws -> SessionSummary {
+        if CursorAgentTranscript.isTranscript(fileURL) {
+            return try CursorAgentTranscript.summary(fileURL: fileURL)
+        }
         guard let (card, walk) = Self.inspect(at: fileURL, collectingTranscript: false) else {
             throw SessionParseError.unreadable(fileURL.lastPathComponent)
         }
@@ -90,6 +121,7 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     }
 
     /// `Agent ef677032…` — enough of the id to tell two unnamed rows apart.
+    /// `SessionSummary.hasPlaceholderTitle` recognises it.
     static func fallbackTitle(agentID: String) -> String {
         let head = agentID.split(separator: "-").first.map(String.init) ?? agentID
         return "Agent \(String(head.prefix(8)))…"
@@ -98,6 +130,9 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     // MARK: - Transcript
 
     public func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
+        if CursorAgentTranscript.isTranscript(fileURL) {
+            return try CursorAgentTranscript.transcript(fileURL: fileURL, range: range)
+        }
         guard let (_, walk) = Self.inspect(at: fileURL, collectingTranscript: true), let walk else {
             throw SessionParseError.unreadable(fileURL.lastPathComponent)
         }

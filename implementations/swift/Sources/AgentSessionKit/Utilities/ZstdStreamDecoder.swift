@@ -77,8 +77,13 @@ public final class ZstdStreamDecoder {
             if inputPos >= inputEnd {
                 guard try refill() else {
                     // The file is spent. A frame still open means the
-                    // writer never finished (or the file was cut).
-                    if inFrame { throw DecodeError.truncated }
+                    // writer never finished (or the file was cut). What
+                    // was decoded before that is returned first; the
+                    // next call throws.
+                    if inFrame {
+                        if produced > 0 { break }
+                        throw DecodeError.truncated
+                    }
                     break
                 }
             }

@@ -116,6 +116,9 @@ public struct AntigravitySessionAdapter: SessionProviderAdapter {
 
         let metadata = AntigravityLiveSQLite.metadataSummary(at: fileURL)
         let firstText = hydrated?.title == nil ? firstHumanPrompt(fileURL: fileURL) : nil
+        // The side stores rarely know a CLI conversation's workspace (see
+        // `workspace(inStepPayload:)`); the user's own step sometimes does.
+        let workspace = hydrated?.projectDir ?? stepWorkspace(fileURL: fileURL)
 
         return summary(
             sessionID: sessionID,
@@ -123,7 +126,7 @@ public struct AntigravitySessionAdapter: SessionProviderAdapter {
             model: metadata?.model,
             title: hydrated?.title ?? firstText,
             summaryText: firstText,
-            projectDir: hydrated?.projectDir,
+            projectDir: workspace,
             createdAt: metadata?.firstDate ?? SessionParsing.creationDate(fileURL),
             lastActiveAt: metadata?.lastDate ?? hydrated?.lastModified ?? SessionParsing.modificationDate(fileURL),
             fileURL: fileURL,
@@ -162,7 +165,8 @@ public struct AntigravitySessionAdapter: SessionProviderAdapter {
     }
 
     /// `Conversation 6529ee47…` — enough of the id to tell two rows apart
-    /// without showing a full UUID in a list.
+    /// without showing a full UUID in a list. `SessionSummary.hasPlaceholderTitle`
+    /// recognises it, so a host need not copy this rule.
     static func fallbackTitle(sessionID: String) -> String {
         let head = sessionID.split(separator: "-").first.map(String.init) ?? sessionID
         return "Conversation \(String(head.prefix(8)))…"
@@ -227,6 +231,56 @@ public struct AntigravitySessionAdapter: SessionProviderAdapter {
     }
 
     static let titleStepScanLimit = 12
+
+    /// The workspace recorded on the conversation's first user steps.
+    private func stepWorkspace(fileURL: URL) -> String? {
+        guard let steps = AntigravityLiveSQLite.firstSteps(at: fileURL, limit: Self.titleStepScanLimit) else {
+            return nil
+        }
+        for step in steps where step.type == Self.userStepType {
+            if let payload = step.payload, let workspace = Self.workspace(inStepPayload: payload) {
+                return workspace
+            }
+        }
+        return nil
+    }
+
+    /// The workspace a user step was sent from: field 19 (the user input),
+    /// sub-field 12 (its context), sub-field 12 — a `file://` URI.
+    ///
+    /// Why this exists: agy CLI builds from 2026-10 on stopped attributing
+    /// prompts in `history.jsonl` (almost every line there is now a
+    /// `slash_command` record with no `conversationId`, and the few prompt
+    /// lines that carry one name no conversation on disk), and the shared
+    /// `conversation_summaries.workspace_uris` is empty for CLI rows. So the
+    /// side stores leave nearly every CLI conversation without a project
+    /// directory. The step records the URI only on some builds and some
+    /// turns; when it is absent the row stays without one rather than
+    /// guessing (the other paths a step carries are agy's own scratch
+    /// directories, not the workspace).
+    static func workspace(inStepPayload payload: Data) -> String? {
+        let bytes = [UInt8](payload)
+        for input in ProtobufWireReader.fields(in: bytes) where input.number == 19 {
+            guard case let .bytes(inputRange) = input.value else { continue }
+            for context in ProtobufWireReader.fields(
+                in: bytes, range: inputRange.startIndex..<inputRange.endIndex
+            ) where context.number == 12 {
+                guard case let .bytes(contextRange) = context.value else { continue }
+                for uri in ProtobufWireReader.fields(
+                    in: bytes, range: contextRange.startIndex..<contextRange.endIndex
+                ) where uri.number == 12 {
+                    guard case let .bytes(text) = uri.value,
+                          let string = String(bytes: text, encoding: .utf8),
+                          string.hasPrefix("file://"),
+                          let path = AntigravityConversationIndex.firstWorkspace(string),
+                          path.hasPrefix("/")
+                    else { continue }
+                    return path
+                }
+            }
+        }
+        return nil
+    }
 
     // MARK: - Transcript
 

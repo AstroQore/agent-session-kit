@@ -284,6 +284,16 @@ public enum SessionParsing {
         (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
     }
 
+    /// A directory that is not itself a symbolic link, checked with
+    /// `lstat` on the path as given. Discovery calls this on every directory
+    /// it is about to enumerate — not only on the children it finds — so a
+    /// link planted anywhere along a provider's tree cannot lead a scan out
+    /// of the store.
+    public static func isRealDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
     public static func isDirectory(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }

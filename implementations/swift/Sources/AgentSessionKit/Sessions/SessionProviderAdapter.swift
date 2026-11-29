@@ -10,6 +10,12 @@ public enum SessionParseError: Error, Hashable, Sendable {
     /// Grok summary sitting in a directory named after a different
     /// session, and so on. Discovery treats this as "skip", not "fail".
     case invalidFormat(String)
+    /// The store is this provider's, but written in a storage-format version
+    /// this build does not know how to read — Mistral Vibe's unified store
+    /// names its own `store_format`. The session still lists from whatever
+    /// the adapter could read safely; only the transcript refuses, rather
+    /// than guessing at a layout it has never seen.
+    case unsupportedVersion(String)
 }
 
 extension SessionParseError: LocalizedError {
@@ -17,6 +23,7 @@ extension SessionParseError: LocalizedError {
         switch self {
         case let .unreadable(detail): return "Unreadable session file: \(detail)"
         case let .invalidFormat(detail): return "Unrecognized session file: \(detail)"
+        case let .unsupportedVersion(detail): return "Unsupported session store version: \(detail)"
         }
     }
 }
@@ -186,8 +193,8 @@ public struct SessionProviderRegistry: Sendable {
     /// The adapters shipped today, one per `SessionProvider`.
     ///
     /// AntiGravity, Claude Cowork, Cursor, Grok Bot, Muse Code, Devin,
-    /// Mistral Vibe, and Muse list and read like the rest but refuse to plan a
-    /// delete, because another running app owns those stores — see
+    /// Mistral Vibe, Muse, DeepSeek Harness, and OpenCode list and read like
+    /// the rest but refuse to plan a delete, because another running app owns those stores — see
     /// `SessionProvider.supportsDeletion`.
     public static func standard(homeDirectory: String = RealHomeDirectory.path) -> SessionProviderRegistry {
         SessionProviderRegistry(adapters: [
@@ -202,7 +209,10 @@ public struct SessionProviderRegistry: Sendable {
             MuseSessionAdapter(),
             DevinSessionAdapter(),
             MistralVibeSessionAdapter(),
-            MuseAgentSessionAdapter()
+            MuseAgentSessionAdapter(),
+            DeepSeekHarnessSessionAdapter(),
+            OpenCodeSessionAdapter(),
+            WorkBuddySessionAdapter()
         ])
     }
 

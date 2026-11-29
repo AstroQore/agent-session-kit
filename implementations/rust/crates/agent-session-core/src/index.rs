@@ -61,6 +61,36 @@ pub struct SessionSummary {
     pub message_count: Option<i64>,
 }
 
+/// `provider_variant` prefix the Swift adapters write on a sub-agent's own
+/// session row (`subagent:<parent id>`). Mirrors
+/// `SessionSummary.subagentVariantPrefix`.
+pub const SUBAGENT_VARIANT_PREFIX: &str = "subagent:";
+
+impl SessionSummary {
+    /// The parent session's id for a `subagent:<id>` row, else `None`.
+    /// Mirrors Swift `SessionSummary.parentSessionID`.
+    pub fn parent_session_id(&self) -> Option<&str> {
+        let rest = self
+            .provider_variant
+            .as_deref()?
+            .strip_prefix(SUBAGENT_VARIANT_PREFIX)?
+            .trim();
+        (!rest.is_empty()).then_some(rest)
+    }
+
+    /// Whether `title` is the adapter's stand-in rather than anything the
+    /// session recorded. Mirrors Swift `SessionSummary.hasPlaceholderTitle`.
+    pub fn has_placeholder_title(&self) -> bool {
+        match (
+            &self.title,
+            self.provider.placeholder_title(&self.session_id),
+        ) {
+            (Some(title), Some(placeholder)) => *title == placeholder,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSearchHit {
     pub session: SessionSummary,
@@ -762,6 +792,10 @@ impl SessionIndexReader {
             "Devin" => "devin",
             "Mistral Vibe" => "mistralVibe",
             "Muse" => "museAgent",
+            "DeepSeek Harness" => "deepSeekHarness",
+            "OpenCode" => "openCode",
+            "WorkBuddy" => "workBuddy",
+            "CodeBuddy Code" => "codeBuddy",
             raw => raw,
         }
     }
@@ -779,7 +813,10 @@ impl SessionIndexReader {
          WHEN 'muse' THEN 'museCode' \
          WHEN 'devin' THEN 'devin' \
          WHEN 'mistralVibe' THEN 'mistralVibe' \
-         WHEN 'museAgent' THEN 'museAgent' END)"
+         WHEN 'museAgent' THEN 'museAgent' \
+         WHEN 'deepSeekHarness' THEN 'deepSeekHarness' \
+         WHEN 'openCode' THEN 'openCode' \
+         WHEN 'workBuddy' THEN 'workBuddy' END)"
     }
 
     fn dedup_nonempty_strings(
@@ -1049,6 +1086,119 @@ mod tests {
             assert_eq!(rows[0].provider, provider);
             assert_eq!(rows[0].title.as_deref(), Some(title));
         }
+    }
+
+    #[test]
+    fn deepseek_harness_and_opencode_rows_list_and_filter_by_either_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture_index(dir.path());
+        let conn = Connection::open(&path).unwrap();
+        // Harness NULL on purpose: the provider default must answer.
+        conn.execute_batch(
+            "INSERT INTO sessions(id, provider, session_id, provider_variant, harness, title, created_at, last_active_at, source_path) \
+             VALUES(8, 'deepSeekHarness', 'session-5c0ffee1-7a1b-4c2d-8e3f-0123456789ab', NULL, NULL, 'dsh row', \
+                    1700008000, 1700008000, \
+                    '/Users/example/.dsh/sessions/--Users-example-proj--/session-5c0ffee1-7a1b-4c2d-8e3f-0123456789ab/session.v4.jsonl.zstd'); \
+             INSERT INTO sessions(id, provider, session_id, provider_variant, harness, title, created_at, last_active_at, source_path) \
+             VALUES(9, 'openCode', 'ses_child', 'subagent:ses_parent', NULL, 'opencode row', 1700009000, 1700009000, \
+                    '/Users/example/.local/share/opencode/opencode.db/ses_child');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = SessionIndexReader::open(&path).unwrap();
+        for (harness, provider, title) in [
+            (
+                "DeepSeek Harness",
+                SessionProvider::DeepSeekHarness,
+                "dsh row",
+            ),
+            (
+                "deepSeekHarness",
+                SessionProvider::DeepSeekHarness,
+                "dsh row",
+            ),
+            ("OpenCode", SessionProvider::OpenCode, "opencode row"),
+            ("openCode", SessionProvider::OpenCode, "opencode row"),
+        ] {
+            let rows = reader
+                .list(&SessionListFilter {
+                    harnesses: Some(vec![harness.to_string()]),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{harness}");
+            assert_eq!(rows[0].provider, provider);
+            assert_eq!(rows[0].title.as_deref(), Some(title));
+        }
+    }
+
+    #[test]
+    fn parent_and_placeholder_helpers_read_stored_rows() {
+        let row = |provider, id: &str, variant: Option<&str>, title: Option<&str>| SessionSummary {
+            row_id: 1,
+            provider,
+            session_id: id.to_string(),
+            provider_variant: variant.map(str::to_string),
+            harness: None,
+            model: None,
+            title: title.map(str::to_string),
+            summary: None,
+            project_dir: None,
+            created_at: None,
+            last_active_at: None,
+            source_path: String::new(),
+            size_bytes: None,
+            message_count: None,
+        };
+        assert_eq!(
+            row(
+                SessionProvider::OpenCode,
+                "ses_child",
+                Some("subagent:ses_parent"),
+                None
+            )
+            .parent_session_id(),
+            Some("ses_parent")
+        );
+        assert_eq!(
+            row(SessionProvider::OpenCode, "x", Some("subagent:"), None).parent_session_id(),
+            None
+        );
+        assert_eq!(
+            row(SessionProvider::Codex, "x", Some("auto-review:y"), None).parent_session_id(),
+            None
+        );
+        let id = "6529ee47-1111-2222-3333-444455556666";
+        assert!(row(
+            SessionProvider::Antigravity,
+            id,
+            None,
+            Some("Conversation 6529ee47…")
+        )
+        .has_placeholder_title());
+        assert!(!row(
+            SessionProvider::Antigravity,
+            id,
+            None,
+            Some("Fix the build")
+        )
+        .has_placeholder_title());
+        assert!(row(
+            SessionProvider::Cursor,
+            "ef677032-aaaa",
+            None,
+            Some("Agent ef677032…")
+        )
+        .has_placeholder_title());
+        assert!(!row(
+            SessionProvider::OpenCode,
+            "ses_x",
+            None,
+            Some("Agent ses_x…")
+        )
+        .has_placeholder_title());
     }
 
     #[test]

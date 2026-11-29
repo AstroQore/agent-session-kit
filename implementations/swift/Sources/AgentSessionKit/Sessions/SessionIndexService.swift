@@ -125,12 +125,10 @@ public actor SessionIndexService {
         func canRead() -> Bool {
             guard url.isFileURL, !url.pathComponents.contains("..") else { return false }
             let physical: URL
-            if adapter.provider == .devin {
-                guard let locator = DevinSessionAdapter.locate(url) else { return false }
-                physical = locator.database
-            } else {
-                physical = url
+            guard let file = SessionStoreLocator.physicalFile(provider: adapter.provider, url: url) else {
+                return false
             }
+            physical = file
             let components = SessionIndexService.pathComponents(physical)
             guard rootPaths.contains(where: {
                 components.count > $0.count && components.starts(with: $0)
@@ -442,7 +440,7 @@ public actor SessionIndexService {
                 // A bounded cold pass puts recent filesystem sources first;
                 // its later slices reuse this one priority snapshot.
                 let mtime: Int64
-                if newestFirst, adapter.provider != .devin {
+                if newestFirst, !SessionStoreLocator.isRowLocator(provider: adapter.provider, url: url) {
                     mtime = (try? SessionChangeFingerprint.statFingerprint(url.path).get())?.mtimeNanos ?? .min
                 } else {
                     mtime = .min
@@ -606,8 +604,16 @@ public actor SessionIndexService {
                     if indexBodies {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
                         result.parsed += 1
-                        let document = try source.adapter.parseTranscript(fileURL: source.url, range: nil)
-                        excerpts = Self.excerpts(from: document, provider: summary.provider)
+                        do {
+                            let document = try source.adapter.parseTranscript(fileURL: source.url, range: nil)
+                            excerpts = Self.excerpts(from: document, provider: summary.provider)
+                        } catch SessionParseError.unsupportedVersion {
+                            // A store this build lists but cannot read the
+                            // body of (an unknown Vibe store format, a
+                            // WorkBuddy database row) is still a session: it
+                            // is indexed with its metadata and no excerpts.
+                            excerpts = []
+                        }
                     } else {
                         excerpts = nil
                     }
@@ -642,7 +648,8 @@ public actor SessionIndexService {
     }
 
     private static func sourceIsRegularFile(_ source: Source) -> Bool {
-        let url = source.adapter.provider == .devin ? source.url.deletingLastPathComponent() : source.url
+        let url = SessionStoreLocator.isRowLocator(provider: source.adapter.provider, url: source.url)
+            ? source.url.deletingLastPathComponent() : source.url
         var info = stat()
         return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
@@ -663,6 +670,9 @@ public actor SessionIndexService {
                 .appendingPathComponent(GrokSessionAdapter.chatHistoryFileName)
             return physical.folding(SessionChangeFingerprint.file(at: history)).size
         case .mistralVibe:
+            if MistralVibeUnifiedStore.isCurrentFile(source.url) {
+                return MistralVibeUnifiedStore.changeFingerprint(current: source.url)?.size ?? physical.size
+            }
             let metadata = MistralVibeSessionAdapter.metadataURL(forMessages: source.url)
             return physical.folding(SessionChangeFingerprint.file(at: metadata)).size
         default:

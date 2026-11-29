@@ -6,6 +6,171 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-30
+
+Cursor's new agent transcripts, Mistral Vibe 3.1's unified store, and three
+new providers — DeepSeek Harness, OpenCode, and WorkBuddy / CodeBuddy Code —
+are listed, read, and searched. New provider and harness raw values
+(`deepSeekHarness`, `openCode`, `workBuddy`, and harness `codeBuddy`) land in
+host caches; hosts with an exhaustive `switch` over `SessionProvider`,
+`Harness`, or `SessionParseError` must add the new cases. The session-index storage contract is unchanged (still v5).
+
+### Added
+
+- **Cursor agent transcripts.** Since 2026-10 Cursor writes agent
+  conversations to `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`
+  and no longer creates `~/.cursor/chats/**/store.db`. `CursorSessionAdapter`
+  lists both under `SessionProvider.cursor`; when an agent id has both, the
+  store is listed and the transcript skipped. Prompts lose Cursor's
+  `<timestamp>` / `<user_query>` envelope (the timestamp dates the message),
+  tool calls become `.tool` messages, and an errored turn end a `.system` one.
+  The project directory comes from the project's `.workspace-trusted` marker,
+  and only when it slugs back to the folder's name (`CursorAgentTranscript.
+  projectSlug(forWorkspacePath:)`: every non-alphanumeric run becomes one
+  `-`). The format records no model, no usage, and no tool results; those stay
+  empty. Sub-agent transcripts (`<id>/subagents/`) are not listed.
+- **`CursorPromptEnvelope`** — the prompt envelope parser, promoted from
+  `AgentSessionLive.CursorPromptText` (which now forwards to it).
+- **Mistral Vibe unified store.** Vibe 3.1's `~/.vibe/logs/session/unified/<id>/`
+  sessions list beside the legacy ones under `SessionProvider.mistralVibe`.
+  The session file is the directory's `CURRENT` pointer; metadata comes from
+  the current generation's `projection-state.json` and `runtime-state.json`
+  (and `meta.json` when present); the transcript is the projection's
+  `harness.public-session-state/v1` history (content-addressed chunks, each
+  checked against its SHA-256 name) plus the journal's in-flight
+  `append_entry` records. A `store_format` other than
+  `mistral.vibe.unified-session-store/v1` still lists; its transcript throws
+  the new `SessionParseError.unsupportedVersion`. Sub-agents are listed with
+  `subagent:<parent id>` in `providerVariant`.
+- **`DeepSeekHarnessSessionAdapter`** — `SessionProvider.deepSeekHarness` /
+  `Harness.deepSeekHarness` ("DeepSeek Harness"): the `dsh` CLI and app,
+  `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` (newest format file
+  only; multi-frame zstd, a frame still being appended tolerated). Title from
+  `session/title`, else the first typed prompt; model from the reply's own
+  response; a fork's inherited events (`session/end-seed`, or `seedLength`
+  before format 2) are dropped from transcript and usage; delegated sessions
+  carry `subagent:<parent id>`. Read-only, no resume command.
+- **`OpenCodeSessionAdapter`** — `SessionProvider.openCode` /
+  `Harness.openCode` ("OpenCode"): one SQLite database,
+  `~/.local/share/opencode/opencode.db`, addressed per row like Devin
+  (`…/opencode.db/<session id>`). Reads `session` (and `session_v2` when
+  present) plus `message` / `part`, or OpenCode 2's `session_message`; missing
+  tables degrade to a list without transcripts. Child sessions carry
+  `subagent:<parent id>`. Read-only; resumes with `opencode --session <id>`.
+- **`WorkBuddySessionAdapter`** — `SessionProvider.workBuddy` with harnesses
+  `Harness.workBuddy` ("WorkBuddy") and `Harness.codeBuddy` ("CodeBuddy
+  Code"); variants `workbuddy`, `workbuddy-ai`, `codebuddy`. Lists rows of
+  `workbuddy.db`'s `sessions` table (no transcript there: the transcript
+  throws `unsupportedVersion`) and reads `projects/**/<id>.jsonl` logs.
+  **The JSONL mapping is not verified against real data** — no machine
+  examined had any. Read-only, no resume.
+- **`SessionUsageReporting`** and **`SessionTokenUsage`** — per-reply token
+  usage from stores that record it, normalised (input excludes cache;
+  output + reasoning is the whole output): DeepSeek Harness, OpenCode,
+  WorkBuddy logs, and Mistral Vibe's unified session total
+  (`isSessionTotal`).
+- **`SessionSummary.subagentVariantPrefix`**, `subagentVariant(parentSessionID:)`,
+  and `parentSessionID`.
+- **`SessionSummary.hasPlaceholderTitle`** and
+  `placeholderTitle(provider:sessionID:)` — whether a title is the adapter's
+  stand-in (AntiGravity's `Conversation 6529ee47…`, Cursor's `Agent
+  ef677032…`), so hosts need not copy the rule. Computed, so rows read back
+  from the index answer too.
+- **`contracts/providers/session-providers.json`** — provider and harness raw
+  values, display names, deletability, resume commands, id charsets, and
+  placeholder titles, checked by both lanes.
+- The Rust lane knows the new providers and harnesses (raw values, default
+  harness, read-only, resume / refusal, harness filters), plus
+  `SessionSummary::parent_session_id()` and `has_placeholder_title()`.
+
+### Changed
+
+- **AntiGravity usage fields (host action required).** `AntigravityGenMetadataReader.Turn`
+  now names the `gen_metadata` usage fields by what they hold, confirmed
+  against agy's own per-step `transcript_full.jsonl`:
+  `outputTokens` is the request's **total** output, reasoning included
+  (field 3 = field 9 + field 10); `reasoningTokens` (9) and
+  `visibleOutputTokens` (10) are its two parts; `cacheReadTokens` (5) is
+  **this request's** cache read, not a running pool (it drops back to 0 on a
+  cache miss); `inputTokens` (2) is fresh input, the prompt less the cache
+  read; `cacheCreationTokens` (4) follows the reference readers' naming and
+  was zero in every record examined. The old names `thoughtsTokens`,
+  `toolTokens`, and `cumulativeCacheReadTokens` (and the initializer taking
+  them) remain as deprecated aliases with the same values. **Hosts must
+  switch to the new fields, stop adding reasoning / visible output to
+  `outputTokens` (that counted output twice), stop differencing the cache
+  read across turns (that under-counted it about fourfold), and invalidate
+  any cached AntiGravity parse results so they are recomputed.**
+- A record whose field 3 is missing reports `outputTokens` as reasoning +
+  visible output.
+
+- `SessionIndexStore.search` is cancellable: a cancelled caller interrupts
+  the running statement (notably the one- and two-character `LIKE` scan) and
+  gets `CancellationError` instead of a late result — also when the interrupt
+  lands inside `sqlite3_step`, which used to surface as a store failure.
+- `SessionLogByteReader` decodes `.zstd` as well as `.zst`.
+- `ZstdStreamDecoder.read` returns the bytes decoded before a truncated final
+  frame and throws `.truncated` on the next call, so a log whose last frame is
+  still being written reads up to it.
+
+### Fixed
+
+- The stores added in this release never read through a symlink. Every
+  file they open — Vibe's `CURRENT`, `meta.json`, `generations/<N>/*.json`,
+  `chunks/*`, and `journal/*`; Cursor's `<id>/<id>.jsonl` and
+  `.workspace-trusted`; dsh's session file; OpenCode's database; WorkBuddy's
+  database and logs — is checked component by component from the store's
+  root down with `lstat` (**`SessionPathGuard`**), so a link at any level
+  (`generations`, `generations/<N>`, a journal segment, a transcript file),
+  not only the last, is refused. Directory enumeration refuses a linked
+  directory the same way (`SessionParsing.isRealDirectory`).
+- A session keeps one index row when its source moves: a dsh session carried
+  over to a newer format file, a Cursor transcript whose agent id gains a
+  store, a legacy Vibe session that reappears in the unified store, a
+  WorkBuddy database row whose session gains a log. The old
+  file stays on disk, so it used to stay indexed beside the new one; the
+  index now prunes a source its adapter has superseded. Discovery also lists
+  a legacy Vibe session only when the unified store has no directory for its
+  id. The v5 index contract is unchanged.
+- Sessions whose transcript is refused as `unsupportedVersion` (an unknown
+  Vibe store format, a WorkBuddy database row) are indexed with their
+  metadata and no excerpts, instead of being skipped when body indexing is
+  on.
+- dsh metadata reads go through the same bounded line scan, so the 32 MiB
+  budget is enforced while reading and a record past 4 MiB is skipped rather
+  than buffered; OpenCode stops decoding a message's parts before they would
+  overrun the 64 MiB transcript budget and reports the read as truncated.
+- Vibe unified sessions read their recovery journal through a bounded line
+  scan (`JSONLLineScanner.scanLines(in:maxBytes:maxLineBytes:while:)`): the
+  history byte budget covers the journal as well as the chunks, a record past
+  4 MiB — or one with no newline — is skipped as it streams past rather than
+  buffered, and the walk stops at the budget keeping what it read. A list row
+  reads at most 1 MiB of history; past that it keeps what the pointer,
+  `meta.json`, and the snapshot say and leaves the last reply and message
+  count empty.
+- A DeepSeek Harness fork gathers nothing while still inside its inherited
+  prefix. A metadata walk that stops before `session/end-seed` (a prefix
+  past the 20,000-line / 32 MiB budget, or a seed still being written) used
+  to report the source session's title, prompt, reply, and model as the
+  fork's; it now leaves them empty. Before format 2, an event without a
+  `seq` is not trusted to be past `seedLength`.
+- WorkBuddy usage without a model of its own takes one only from another
+  line of the same reply (`messageId`), never from an earlier reply; with
+  none, the model is `nil` rather than a guess a host would price wrongly.
+
+- AntiGravity CLI conversations take their project directory from the user
+  step's workspace URI when the side stores have none. agy CLI builds since
+  2026-10 stopped attributing `history.jsonl` lines to conversations and
+  leave `conversation_summaries.workspace_uris` empty, which is why nearly
+  every CLI row had no project directory; most still have none, because the
+  step records it only sometimes.
+
+### Not yet
+
+- The Rust lane discovers and parses only Codex and Claude Code, as before:
+  the new stores are readable there only through an index the Swift lane
+  built.
+
 ## [0.13.0] - 2026-11-06
 
 Hosts can refresh cached sessions in bounded, resumable batches while cached

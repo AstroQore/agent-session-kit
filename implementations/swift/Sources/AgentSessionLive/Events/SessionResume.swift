@@ -86,9 +86,9 @@ public enum SessionResume: Sendable {
     /// a given session: only its CLI surface takes a conversation id.
     public static func isResumable(_ harness: Harness) -> Bool {
         switch harness {
-        case .claudeCowork, .cursor, .grokBot, .museAgent: false
+        case .claudeCowork, .cursor, .grokBot, .museAgent, .deepSeekHarness, .workBuddy, .codeBuddy: false
         case .codex, .chatgptWork, .claudeCode, .geminiCLI, .antigravity, .grokBuild, .museCode,
-             .devin, .mistralVibe: true
+             .devin, .mistralVibe, .openCode: true
         }
     }
 
@@ -130,7 +130,12 @@ public enum SessionResume: Sendable {
             return "Muse conversations run on Meta's servers; there is nothing local to resume."
         case .antigravity:
             return "Only AntiGravity's CLI sessions take a conversation id; an IDE session has none."
-        case .codex, .chatgptWork, .claudeCode, .geminiCLI, .grokBuild, .museCode, .devin, .mistralVibe:
+        case .deepSeekHarness:
+            return "DeepSeek Harness has no resume command that works on every install."
+        case .workBuddy, .codeBuddy:
+            return "WorkBuddy and CodeBuddy publish no command that reopens a session."
+        case .codex, .chatgptWork, .claudeCode, .geminiCLI, .grokBuild, .museCode, .devin, .mistralVibe,
+             .openCode:
             return "This session cannot be resumed from the command line."
         }
     }
@@ -158,6 +163,9 @@ public extension Harness {
         case .museAgent: .museAgent
         case .devin: .devin
         case .mistralVibe: .mistralVibe
+        case .deepSeekHarness: .deepSeekHarness
+        case .openCode: .openCode
+        case .workBuddy, .codeBuddy: .workBuddy
         }
     }
 }
