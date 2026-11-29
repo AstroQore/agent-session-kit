@@ -71,6 +71,9 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
     static let maxMetadataLines = 20_000
     /// Decompressed bytes walked for metadata.
     static let maxMetadataBytes: Int64 = 32 * 1024 * 1024
+    /// One record longer than this is skipped by a metadata walk as it
+    /// streams past, never buffered whole.
+    static let maxMetadataLineBytes = 4 * 1024 * 1024
     /// Messages kept in one transcript; the rest is reported as truncated.
     static let maxTranscriptMessages = 20_000
     static let maxToolTextCharacters = 4_000
@@ -196,11 +199,18 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
         var usage: [SessionTokenUsage] = []
         var truncated = false
         var completed = true
+        /// Decompressed bytes the walk took from the file.
+        var bytesRead: Int64 = 0
     }
 
     enum Need { case metadata, transcript, usage }
 
-    static func read(_ url: URL, need: Need) throws -> Read {
+    static func read(
+        _ url: URL,
+        need: Need,
+        metadataByteBudget: Int64 = maxMetadataBytes,
+        metadataLineBudget: Int = maxMetadataLineBytes
+    ) throws -> Read {
         guard isRegularFile(url), formatVersion(ofFileName: url.lastPathComponent) != nil else {
             throw SessionParseError.invalidFormat("\(url.lastPathComponent): not a dsh session file")
         }
@@ -237,10 +247,10 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
             ))
         }
 
-        let completed = JSONLLineScanner.scanLines(in: url) { line in
+        func visit(_ line: Data) -> Bool {
             lines += 1
             bytes += Int64(line.count) + 1
-            if need == .metadata, lines > maxMetadataLines || bytes > maxMetadataBytes {
+            if need == .metadata, lines > maxMetadataLines {
                 return false
             }
             guard let object = SessionParsing.json(line) else { return true }
@@ -330,6 +340,20 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
                 break
             }
             return true
+        }
+        let completed: Bool
+        if need == .metadata {
+            // The byte budget is enforced while reading, and one oversized or
+            // newline-free record is skipped as it streams past, so a metadata
+            // walk never holds more than a line budget of any single record.
+            let scan = JSONLLineScanner.scanLines(
+                in: url, maxBytes: metadataByteBudget, maxLineBytes: metadataLineBudget, while: visit
+            )
+            completed = scan.opened
+            result.bytesRead = scan.bytesRead
+        } else {
+            completed = JSONLLineScanner.scanLines(in: url, while: visit)
+            result.bytesRead = bytes
         }
         if headerFailed || result.header == nil {
             throw SessionParseError.invalidFormat("\(url.lastPathComponent): no session header")

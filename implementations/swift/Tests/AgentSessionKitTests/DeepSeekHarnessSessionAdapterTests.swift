@@ -237,6 +237,30 @@ final class DeepSeekHarnessSessionAdapterTests: XCTestCase {
         XCTAssertEqual(try adapter.parseTranscript(fileURL: url).messages.first?.text, "Tidy the build script")
     }
 
+    func testAMetadataWalkStopsAtItsByteBudgetInsideAnUnterminatedRecord() throws {
+        // A record with no newline, far larger than the budget: the walk must
+        // stop reading at the budget rather than buffer the record whole.
+        let huge = "{\"type\":\"user/message\",\"seq\":1,\"data\":{\"content\":\"" + String(repeating: "x", count: 1 << 20)
+        let url = try write([header(), huge])
+        let budget: Int64 = 64 * 1024
+        let read = try DeepSeekHarnessSessionAdapter.read(
+            url, need: .metadata, metadataByteBudget: budget, metadataLineBudget: 16 * 1024
+        )
+        XCTAssertNotNil(read.header)
+        XCTAssertLessThanOrEqual(read.bytesRead, budget)
+        XCTAssertNil(read.firstPrompt)
+        // The public entry point still yields the row from the header.
+        XCTAssertNoThrow(try adapter.extractMetadata(fileURL: url))
+    }
+
+    func testAMetadataWalkSkipsAnOversizedRecordAndKeepsReading() throws {
+        let big = user(1, String(repeating: "y", count: 64 * 1024))
+        let url = try write([header(), big, user(2, "Second prompt"), event("session/title", 3, ["title": "Kept"])])
+        let read = try DeepSeekHarnessSessionAdapter.read(url, need: .metadata, metadataLineBudget: 16 * 1024)
+        XCTAssertEqual(read.firstPrompt, "Second prompt")
+        XCTAssertEqual(read.title, "Kept")
+    }
+
     func testAHalfWrittenSeedYieldsNothing() throws {
         let seed = [user(1, "Parent prompt"), assistant(2, [["type": "text", "text": "Parent reply"]]),
                     event("session/title", 3, ["title": "Parent title"])]

@@ -106,7 +106,8 @@ host caches; hosts with an exhaustive `switch` over `SessionProvider`,
 
 - `SessionIndexStore.search` is cancellable: a cancelled caller interrupts
   the running statement (notably the one- and two-character `LIKE` scan) and
-  gets `CancellationError` instead of a late result.
+  gets `CancellationError` instead of a late result — also when the interrupt
+  lands inside `sqlite3_step`, which used to surface as a store failure.
 - `SessionLogByteReader` decodes `.zstd` as well as `.zst`.
 - `ZstdStreamDecoder.read` returns the bytes decoded before a truncated final
   frame and throws `.truncated` on the next call, so a log whose last frame is
@@ -125,7 +126,8 @@ host caches; hosts with an exhaustive `switch` over `SessionProvider`,
   directory the same way (`SessionParsing.isRealDirectory`).
 - A session keeps one index row when its source moves: a dsh session carried
   over to a newer format file, a Cursor transcript whose agent id gains a
-  store, a legacy Vibe session that reappears in the unified store. The old
+  store, a legacy Vibe session that reappears in the unified store, a
+  WorkBuddy database row whose session gains a log. The old
   file stays on disk, so it used to stay indexed beside the new one; the
   index now prunes a source its adapter has superseded. Discovery also lists
   a legacy Vibe session only when the unified store has no directory for its
@@ -134,6 +136,10 @@ host caches; hosts with an exhaustive `switch` over `SessionProvider`,
   Vibe store format, a WorkBuddy database row) are indexed with their
   metadata and no excerpts, instead of being skipped when body indexing is
   on.
+- dsh metadata reads go through the same bounded line scan, so the 32 MiB
+  budget is enforced while reading and a record past 4 MiB is skipped rather
+  than buffered; OpenCode stops decoding a message's parts before they would
+  overrun the 64 MiB transcript budget and reports the read as truncated.
 - Vibe unified sessions read their recovery journal through a bounded line
   scan (`JSONLLineScanner.scanLines(in:maxBytes:maxLineBytes:while:)`): the
   history byte budget covers the journal as well as the chunks, a record past

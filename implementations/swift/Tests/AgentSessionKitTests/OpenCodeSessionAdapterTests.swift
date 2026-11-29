@@ -120,6 +120,29 @@ final class OpenCodeSessionAdapterTests: XCTestCase {
         XCTAssertFalse(document.messages.contains { $0.text.contains("private") || $0.text.contains("system note") })
     }
 
+    func testPartsStopBeforeTheRemainingBudgetAndReportTheCut() throws {
+        // One message whose parts together outrun the budget: the lookup must
+        // stop collecting before it is spent, and the read must say so.
+        let user = ["role": "user", "time": ["created": 1_780_000_001_000]] as [String: Any]
+        var sql = Self.v1Schema + sessionRow("ses_big")
+        sql += "INSERT INTO message VALUES('msg_01', 'ses_big', 1780000001000, 1780000001000, \(quoted(json(user))));"
+        for index in 0..<8 {
+            let part = ["type": "text", "text": "part \(index) " + String(repeating: "z", count: 1_000)]
+            sql += "INSERT INTO part VALUES('prt_\(index)', 'msg_01', 'ses_big', 1, 1, \(quoted(json(part))));"
+        }
+        try makeDatabase(sql)
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(database.path, &handle, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        let budget = 3_500
+        let read = try OpenCodeSessionAdapter.messages(handle!, sessionID: "ses_big", withParts: true, byteBudget: budget)
+        XCTAssertTrue(read.cut)
+        let kept = read.messages.flatMap(\.pieces)
+        XCTAssertFalse(kept.isEmpty)
+        XCTAssertLessThan(kept.count, 8)
+        XCTAssertLessThanOrEqual(kept.reduce(0) { $0 + $1.1.utf8.count } + read.messages.reduce(0) { $0 + $1.bytes }, budget)
+    }
+
     func testUsagePerAssistantMessage() throws {
         try makeDatabase(Self.v1Schema + sessionRow("ses_a") + v1Conversation(session: "ses_a"))
         let usage = try adapter.tokenUsage(fileURL: locator("ses_a"))

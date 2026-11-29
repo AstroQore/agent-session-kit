@@ -53,8 +53,23 @@ enum SessionStoreLocator {
             return CursorAgentTranscript.isTranscript(url) && CursorAgentTranscript.hasStore(forTranscript: url)
         case .mistralVibe:
             return MistralVibeSessionAdapter.legacySessionMovedToUnified(messages: url)
+        case .workBuddy:
+            guard let (database, sessionID) = WorkBuddySessionAdapter.locate(url) else { return false }
+            return supersededRowIDs(provider: provider, database: database).contains(sessionID)
         default:
             return false
+        }
+    }
+
+    /// `isSuperseded` for every row locator of one database at once: the
+    /// ids whose row discovery skips because another source now stands for
+    /// the session (WorkBuddy lists a session's log over its row).
+    static func supersededRowIDs(provider: SessionProvider, database: URL) -> Set<String> {
+        switch provider {
+        case .workBuddy:
+            return WorkBuddySessionAdapter.sessionIDsSupersededByLogs(database: database)
+        default:
+            return []
         }
     }
 

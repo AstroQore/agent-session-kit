@@ -109,13 +109,16 @@ public enum JSONLLineScanner {
         var skipping = false
         var oversized = 0
         var total: Int64 = 0
+        // Where the newline search resumes: bytes already searched are not
+        // searched again, so a long line costs linear time, not quadratic.
+        var searched = 0
         do {
             while total < maxBytes,
                   let chunk = try handle.read(upToCount: Int(min(Int64(chunkSize), maxBytes - total))),
                   !chunk.isEmpty {
                 total += Int64(chunk.count)
                 buffer.append(contentsOf: chunk)
-                var i = lineStart
+                var i = max(lineStart, searched)
                 while i < buffer.count {
                     if buffer[i] == 0x0A {
                         if skipping {
@@ -127,6 +130,7 @@ public enum JSONLLineScanner {
                     }
                     i += 1
                 }
+                searched = buffer.count
                 if !skipping, buffer.count - lineStart > maxLineBytes {
                     skipping = true
                     oversized += 1
@@ -134,8 +138,10 @@ public enum JSONLLineScanner {
                 if skipping {
                     buffer.removeAll(keepingCapacity: true)
                     lineStart = 0
+                    searched = 0
                 } else if lineStart > chunkSize {
                     buffer.removeFirst(lineStart)
+                    searched -= lineStart
                     lineStart = 0
                 }
             }

@@ -646,9 +646,16 @@ public actor SessionIndexStore {
                 confirmed.append(file)
             }
         }
-        for (key, rows) in databaseRows {
+        for (key, allRows) in databaseRows {
             let database = key.database
             guard !Task.isCancelled else { return [] }
+            // A row another source now stands for (a WorkBuddy log with the
+            // same id) is pruned like a deleted one, as `isSuperseded` does
+            // for files, so the session keeps one row in the index.
+            let superseded = SessionStoreLocator.supersededRowIDs(provider: key.provider, database: database)
+            let rows = allRows.filter { !superseded.contains($0.id) }
+            confirmed.append(contentsOf: allRows.filter { superseded.contains($0.id) }.map(\.file))
+            if rows.isEmpty { continue }
             if missingFile(at: database.path) {
                 confirmed.append(contentsOf: rows.map(\.file))
             } else if DevinSessionAdapter.isRegularFile(database),
@@ -989,14 +996,23 @@ public actor SessionIndexStore {
     /// runs on the actor's own thread inside `sqlite3_step`, so it reads the
     /// same task's cancellation flag and costs a branch every few thousand
     /// virtual-machine steps.
-    private func interruptible<T>(_ body: () throws -> T) throws -> T {
+    func interruptible<T>(_ body: () throws -> T) throws -> T {
         try Task.checkCancellation()
         guard let database else { throw SessionIndexError.statement }
         sqlite3_progress_handler(database, Self.cancellationCheckInterval, { _ in
             Task.isCancelled ? 1 : 0
         }, nil)
         defer { sqlite3_progress_handler(database, 0, nil, nil) }
-        let value = try body()
+        let value: T
+        do {
+            value = try body()
+        } catch {
+            // The handler's interrupt ends `sqlite3_step` with
+            // `SQLITE_INTERRUPT`, which the statement helpers report as a
+            // store failure. When the task was cancelled, that is what it is.
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
         try Task.checkCancellation()
         return value
     }
@@ -1280,7 +1296,7 @@ public actor SessionIndexStore {
 
     // MARK: - SQLite plumbing
 
-    private enum Binding {
+    enum Binding {
         case text(String)
         case integer(Int64)
         case null
@@ -1313,7 +1329,7 @@ public actor SessionIndexStore {
         }
     }
 
-    private func scalarInt(_ sql: String, _ bindings: [Binding]) throws -> Int64? {
+    func scalarInt(_ sql: String, _ bindings: [Binding]) throws -> Int64? {
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         bindAll(bindings, to: statement)

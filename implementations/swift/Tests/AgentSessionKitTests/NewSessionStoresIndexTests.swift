@@ -169,6 +169,45 @@ final class NewSessionStoresIndexTests: XCTestCase {
         XCTAssertEqual(page.summaries.map(\.title), ["Row title"])
     }
 
+    func testAWorkBuddyRowGivesWayToALogOfTheSameID() async throws {
+        let (service, store) = try makeService([WorkBuddySessionAdapter()])
+        let id = "22222222-aaaa-4bbb-8ccc-000000000009"
+        let directory = home.appendingPathComponent(".workbuddy", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var handle: OpaquePointer?
+        sqlite3_open(directory.appendingPathComponent("workbuddy.db").path, &handle)
+        sqlite3_exec(handle, """
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, user_id TEXT NOT NULL, title TEXT,
+                custom_title TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+            INSERT INTO sessions VALUES('\(id)', '/Users/example/d', 'u', 'Row title', NULL, 1780000000000, 1780000001000);
+            INSERT INTO sessions VALUES('other', '/Users/example/d', 'u', 'Other row', NULL, 1780000000000, 1780000001000);
+            """, nil, nil, nil)
+        sqlite3_close(handle)
+        await service.refreshIndex()
+        var page = try await store.summaryPage(providers: [.workBuddy])
+        XCTAssertEqual(Set(page.summaries.map(\.title)), ["Row title", "Other row"])
+
+        // The same session now has a log: discovery lists the log and skips
+        // the row, so the index must keep one row for it — the log's.
+        let projects = directory.appendingPathComponent("projects/Users-example-d", isDirectory: true)
+        try FileManager.default.createDirectory(at: projects, withIntermediateDirectories: true)
+        let log = projects.appendingPathComponent("\(id).jsonl")
+        let lines = [
+            line(["type": "message", "role": "user", "sessionId": id, "cwd": "/Users/example/d",
+                  "timestamp": 1_780_000_002_000, "content": "quokka survey"]),
+            line(["type": "ai-title", "aiTitle": "From the log", "sessionId": id, "timestamp": 1_780_000_003_000])
+        ]
+        try (lines.joined(separator: "\n") + "\n").write(to: log, atomically: true, encoding: .utf8)
+        await service.refreshIndex()
+        page = try await store.summaryPage(providers: [.workBuddy])
+        XCTAssertEqual(page.totalCount, 2)
+        XCTAssertEqual(Set(page.summaries.map(\.title)), ["From the log", "Other row"])
+        let mine = page.summaries.filter { $0.sessionID == id }
+        XCTAssertEqual(mine.count, 1)
+        XCTAssertEqual(mine.first.map { SessionTestPaths.canonical(URL(fileURLWithPath: $0.sourcePath)) },
+                       SessionTestPaths.canonical(log))
+    }
+
     func testABoundedScanStopsAtItsBudgetAndSkipsGiantLines() throws {
         let url = home.appendingPathComponent("scan.jsonl")
         let giant = String(repeating: "g", count: 300_000)
@@ -244,6 +283,26 @@ final class NewSessionStoresIndexTests: XCTestCase {
         XCTAssertEqual(again.count, 1)
     }
 
+    func testAStatementInterruptedByCancellationThrowsCancellation() async throws {
+        // Cancelled while a statement is running: the progress handler
+        // interrupts it, and the caller must see a cancellation, not a store
+        // failure.
+        let store = try SessionIndexStore(url: home.appendingPathComponent("index/session_index.sqlite3"))
+        let task = Task { () -> Int64? in
+            try await store.runCancelledMidStatement()
+        }
+        do {
+            _ = try await task.value
+            XCTFail("an interrupted statement must not return a value")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+        // The store still works afterwards.
+        let count = try await store.sessionCount()
+        XCTAssertEqual(count, 0)
+    }
+
     func testAnOversizedWorkspaceMarkerIsIgnored() throws {
         let project = home.appendingPathComponent(".cursor/projects/Users-example-p", isDirectory: true)
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
@@ -254,5 +313,21 @@ final class NewSessionStoresIndexTests: XCTestCase {
         try "{\"workspacePath\":\"/Users/example/p\"}"
             .write(to: project.appendingPathComponent(".workspace-trusted"), atomically: true, encoding: .utf8)
         XCTAssertEqual(CursorAgentTranscript.workspacePath(projectDirectory: project), "/Users/example/p")
+    }
+}
+
+private extension SessionIndexStore {
+    /// Cancels the running task from inside `interruptible`, after its
+    /// up-front check, then runs a statement long enough for the progress
+    /// handler to interrupt it.
+    func runCancelledMidStatement() throws -> Int64? {
+        try interruptible {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try scalarInt(
+                "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 10000000) "
+                    + "SELECT count(*) FROM c",
+                []
+            )
+        }
     }
 }

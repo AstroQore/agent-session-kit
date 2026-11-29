@@ -226,7 +226,8 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
     /// when `withParts`. Bounded by message count and decoded bytes; the
     /// second value says the bound was hit.
     static func messages(
-        _ handle: OpaquePointer, sessionID: String, withParts: Bool, order: String = "ASC", limit: Int = maxMessages
+        _ handle: OpaquePointer, sessionID: String, withParts: Bool, order: String = "ASC", limit: Int = maxMessages,
+        byteBudget: Int = maxTranscriptBytes
     ) throws -> (messages: [Message], cut: Bool) {
         if usesV2Messages(handle, sessionID: sessionID) {
             return try v2Messages(handle, sessionID: sessionID, order: order, limit: limit)
@@ -242,7 +243,7 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
         let partLookup = withParts && hasTable(handle, "part") ? try PartLookup(handle) : nil
 
         var out: [Message] = []
-        var budget = maxTranscriptBytes
+        var budget = byteBudget
         var cut = false
         loop: while true {
             switch sqlite3_step(statement) {
@@ -254,10 +255,14 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
                 budget -= length
                 let role = SessionParsing.string(object["role"]) ?? ""
                 var pieces: [(SessionRole, String)] = []
+                var partsCut = false
                 if let partLookup {
-                    let (parts, partBytes) = try partLookup.parts(messageID: id)
-                    budget -= partBytes
-                    pieces = parts.flatMap { v1Pieces(role: role, part: $0) }
+                    // The lookup stops collecting before the remaining budget
+                    // is spent, so one message's parts cannot overrun it.
+                    let lookup = try partLookup.parts(messageID: id, budget: max(0, budget))
+                    budget -= lookup.bytes
+                    partsCut = lookup.truncated
+                    pieces = lookup.parts.flatMap { v1Pieces(role: role, part: $0) }
                 }
                 let time = object["time"] as? [String: Any]
                 out.append(Message(
@@ -270,6 +275,7 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
                     pieces: pieces,
                     bytes: length
                 ))
+                if partsCut { cut = true; break loop }
             case SQLITE_DONE:
                 break loop
             default:
@@ -397,7 +403,11 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
 
         deinit { sqlite3_finalize(statement) }
 
-        func parts(messageID: String) throws -> ([[String: Any]], Int) {
+        /// A message's parts, decoded until the next one would take more
+        /// than `budget` bytes; `truncated` says parts were left unread.
+        func parts(
+            messageID: String, budget: Int = .max
+        ) throws -> (parts: [[String: Any]], bytes: Int, truncated: Bool) {
             sqlite3_reset(statement)
             sqlite3_clear_bindings(statement)
             DevinSessionAdapter.bind(statement, 1, messageID)
@@ -407,12 +417,17 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
             while true {
                 switch sqlite3_step(statement) {
                 case SQLITE_ROW:
+                    // Checked on the column's size, before it is decoded.
+                    let size = Int(sqlite3_column_bytes(statement, 0))
+                    if size > budget - bytes {
+                        return (out, bytes, true)
+                    }
                     if let (object, length) = OpenCodeSessionAdapter.jsonColumn(statement, 0) {
                         out.append(object)
                         bytes += length
                     }
                 case SQLITE_DONE:
-                    return (out, bytes)
+                    return (out, bytes, false)
                 default:
                     throw LiveSQLiteReader.ReadError.statement
                 }

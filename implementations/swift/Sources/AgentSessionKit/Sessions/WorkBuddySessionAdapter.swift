@@ -110,17 +110,9 @@ public struct WorkBuddySessionAdapter: SessionProviderAdapter, SessionUsageRepor
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
         var out: [URL] = []
         for root in roots(homeDirectory: homeDirectory) where Self.isDirectory(root) {
-            let projects = root.appendingPathComponent(Self.projectsDirectory, isDirectory: true)
-            var logIDs: Set<String> = []
-            if Self.isDirectory(projects) {
-                let logs = SessionParsing.collectFiles(under: projects) { url in
-                    url.pathExtension == "jsonl" && !url.pathComponents.contains("subagents")
-                }
-                for log in logs.prefix(Self.maxLogs) {
-                    out.append(log)
-                    logIDs.insert(log.deletingPathExtension().lastPathComponent)
-                }
-            }
+            let logs = Self.logs(in: root)
+            out.append(contentsOf: logs)
+            let logIDs = Self.sessionIDs(ofLogs: logs)
             let database = root.appendingPathComponent(Self.databaseFileName)
             guard Self.isRegularFile(database) else { continue }
             let ids = LiveSQLiteReader.read(at: database) { try Self.sessionIDs($0) } ?? []
@@ -129,6 +121,29 @@ public struct WorkBuddySessionAdapter: SessionProviderAdapter, SessionUsageRepor
             }
         }
         return out
+    }
+
+    /// The session logs discovery lists under one app folder.
+    static func logs(in root: URL) -> [URL] {
+        let projects = root.appendingPathComponent(projectsDirectory, isDirectory: true)
+        guard isDirectory(projects) else { return [] }
+        let logs = SessionParsing.collectFiles(under: projects) { url in
+            url.pathExtension == "jsonl" && !url.pathComponents.contains("subagents")
+        }
+        return Array(logs.prefix(maxLogs))
+    }
+
+    static func sessionIDs(ofLogs logs: [URL]) -> Set<String> {
+        Set(logs.map { $0.deletingPathExtension().lastPathComponent })
+    }
+
+    /// Ids of the database rows beside `database` that a log for the same
+    /// session replaces: discovery lists the log and skips the row, so the
+    /// index treats the row as superseded and prunes it.
+    static func sessionIDsSupersededByLogs(database: URL) -> Set<String> {
+        let root = database.deletingLastPathComponent()
+        guard isDirectory(root) else { return [] }
+        return sessionIDs(ofLogs: logs(in: root))
     }
 
     static func locate(_ url: URL) -> (database: URL, sessionID: String)? {
