@@ -228,6 +228,21 @@ final class MistralVibeUnifiedStoreTests: XCTestCase {
         XCTAssertNotEqual(before, adapter.changeFingerprint(fileURL: current))
     }
 
+    func testLinkedUnifiedAndChunkDirectoriesAreNotFollowed() throws {
+        let current = try writeSession()
+        let chunks = current.deletingLastPathComponent().appendingPathComponent("chunks")
+        let outside = home.appendingPathComponent("outside-chunks")
+        try FileManager.default.moveItem(at: chunks, to: outside)
+        try FileManager.default.createSymbolicLink(at: chunks, withDestinationURL: outside)
+        XCTAssertEqual(try adapter.parseTranscript(fileURL: current).messages, [])
+
+        let unified = root.appendingPathComponent("unified")
+        let moved = home.appendingPathComponent("outside-unified")
+        try FileManager.default.moveItem(at: unified, to: moved)
+        try FileManager.default.createSymbolicLink(at: unified, withDestinationURL: moved)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+    }
+
     func testASymlinkedSessionDirectoryIsNotListed() throws {
         let current = try writeSession()
         try FileManager.default.createSymbolicLink(

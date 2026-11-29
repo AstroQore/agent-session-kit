@@ -66,7 +66,7 @@ public enum CursorAgentTranscript {
             let transcripts = project.appendingPathComponent(transcriptsDirectoryName, isDirectory: true)
             for agent in directories(in: transcripts) {
                 let file = agent.appendingPathComponent(agent.lastPathComponent + ".jsonl")
-                guard isRegularFile(file) else { continue }
+                guard SessionParsing.isRealDirectory(agent), isRegularFile(file) else { continue }
                 out.append(file)
                 if out.count >= maxTranscripts { return out.sorted { $0.path < $1.path } }
             }
@@ -76,6 +76,10 @@ public enum CursorAgentTranscript {
 
     /// Non-hidden, non-symlinked child directories, sorted.
     private static func directories(in url: URL) -> [URL] {
+        // The directory being listed must not be a link either: a linked
+        // `agent-transcripts` (or project, or session) directory would
+        // otherwise be followed out of the store.
+        guard SessionParsing.isRealDirectory(url) else { return [] }
         guard let children = try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],

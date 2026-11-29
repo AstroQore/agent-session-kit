@@ -85,6 +85,25 @@ host caches; hosts with an exhaustive `switch` over `SessionProvider`,
 
 ### Changed
 
+- **AntiGravity usage fields (host action required).** `AntigravityGenMetadataReader.Turn`
+  now names the `gen_metadata` usage fields by what they hold, confirmed
+  against agy's own per-step `transcript_full.jsonl`:
+  `outputTokens` is the request's **total** output, reasoning included
+  (field 3 = field 9 + field 10); `reasoningTokens` (9) and
+  `visibleOutputTokens` (10) are its two parts; `cacheReadTokens` (5) is
+  **this request's** cache read, not a running pool (it drops back to 0 on a
+  cache miss); `inputTokens` (2) is fresh input, the prompt less the cache
+  read; `cacheCreationTokens` (4) follows the reference readers' naming and
+  was zero in every record examined. The old names `thoughtsTokens`,
+  `toolTokens`, and `cumulativeCacheReadTokens` (and the initializer taking
+  them) remain as deprecated aliases with the same values. **Hosts must
+  switch to the new fields, stop adding reasoning / visible output to
+  `outputTokens` (that counted output twice), stop differencing the cache
+  read across turns (that under-counted it about fourfold), and invalidate
+  any cached AntiGravity parse results so they are recomputed.**
+- A record whose field 3 is missing reports `outputTokens` as reasoning +
+  visible output.
+
 - `SessionIndexStore.search` is cancellable: a cancelled caller interrupts
   the running statement (notably the one- and two-character `LIKE` scan) and
   gets `CancellationError` instead of a late result.
@@ -94,6 +113,22 @@ host caches; hosts with an exhaustive `switch` over `SessionProvider`,
   still being written reads up to it.
 
 ### Fixed
+
+- Discovery for the stores added in this release refuses a symlink at every
+  directory it enumerates, not only at the entries it finds: a linked
+  `agent-transcripts`, Cursor `projects` root, dsh project or sessions
+  directory, Vibe `unified` / `chunks` / `journal` directory, OpenCode store
+  directory, or WorkBuddy `projects` directory is no longer followed out of
+  the provider's store (`SessionParsing.isRealDirectory`).
+- A DeepSeek Harness fork gathers nothing while still inside its inherited
+  prefix. A metadata walk that stops before `session/end-seed` (a prefix
+  past the 20,000-line / 32 MiB budget, or a seed still being written) used
+  to report the source session's title, prompt, reply, and model as the
+  fork's; it now leaves them empty. Before format 2, an event without a
+  `seq` is not trusted to be past `seedLength`.
+- WorkBuddy usage without a model of its own takes one only from another
+  line of the same reply (`messageId`), never from an earlier reply; with
+  none, the model is `nil` rather than a guess a host would price wrongly.
 
 - AntiGravity CLI conversations take their project directory from the user
   step's workspace URI when the side stores have none. agy CLI builds since

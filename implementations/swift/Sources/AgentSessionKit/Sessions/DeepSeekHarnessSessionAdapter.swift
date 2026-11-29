@@ -96,6 +96,10 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
     }
 
     static func directories(in url: URL) -> [URL] {
+        // The directory being listed must not be a link either: a linked
+        // `agent-transcripts` (or project, or session) directory would
+        // otherwise be followed out of the store.
+        guard SessionParsing.isRealDirectory(url) else { return [] }
         guard let children = try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -131,6 +135,7 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
     /// The newest format's file in a session directory; on a tie between a
     /// plain and a compressed spelling, the one written last.
     static func sessionFile(in directory: URL) -> URL? {
+        guard SessionParsing.isRealDirectory(directory) else { return nil }
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
         var best: (url: URL, version: Int, modified: Date)?
         for name in names {
@@ -202,6 +207,12 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
         var lines = 0
         var bytes: Int64 = 0
         var headerFailed = false
+        // Whether the walk is still inside a fork's inherited prefix. Nothing
+        // is gathered there — not a title, a prompt, a reply, a model, or a
+        // usage record — so a walk that stops before the prefix ends (a
+        // metadata budget spent, a seed still being written) yields an empty
+        // row rather than the source session's facts under the fork's id.
+        var inSeed = false
 
         func reset() {
             // A fork's seed ends here: what was gathered so far is its
@@ -238,6 +249,7 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
                     return false
                 }
                 result.header = parsed
+                inSeed = parsed.version >= 2 ? parsed.isSeeded : (parsed.seedLength ?? 0) > 0
                 return true
             }
             guard let type = SessionParsing.string(object["type"]),
@@ -245,13 +257,21 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
             else { return true }
 
             if type == "session/end-seed" {
-                if header.version >= 2, header.isSeeded, SessionParsing.bool(data["inherited"]) { reset() }
+                if header.version >= 2, header.isSeeded, SessionParsing.bool(data["inherited"]) {
+                    reset()
+                    inSeed = false
+                }
                 return true
             }
-            if header.version < 2, let seedLength = header.seedLength,
-               let seq = (object["seq"] as? NSNumber)?.int64Value, seq < seedLength {
-                return true
+            if header.version < 2, let seedLength = header.seedLength {
+                // Before format 2 the prefix is the first `seedLength` events
+                // by `seq`; an event without one is not trusted to be past it.
+                guard let seq = (object["seq"] as? NSNumber)?.int64Value, seq >= seedLength else {
+                    return true
+                }
+                inSeed = false
             }
+            if inSeed { return true }
 
             let time = SessionParsing.date(object["time"])
             if let time { result.lastEventAt = max(result.lastEventAt ?? time, time) }

@@ -79,7 +79,7 @@ enum MistralVibeUnifiedStore {
     /// following a link.
     static func discover(root: URL) -> [URL] {
         let unified = root.appendingPathComponent(directoryName, isDirectory: true)
-        guard isDirectory(unified),
+        guard SessionParsing.isRealDirectory(root), SessionParsing.isRealDirectory(unified),
               let children = try? FileManager.default.contentsOfDirectory(
                 at: unified,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -97,8 +97,7 @@ enum MistralVibeUnifiedStore {
     }
 
     static func isDirectory(_ url: URL) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        return values?.isSymbolicLink == false && values?.isDirectory == true
+        SessionParsing.isRealDirectory(url)
     }
 
     /// `…/unified/<id>/CURRENT`.
@@ -199,7 +198,7 @@ enum MistralVibeUnifiedStore {
         }
         let directory = current.deletingLastPathComponent()
         let directoryID = directory.lastPathComponent
-        guard isUsableSessionID(directoryID) else {
+        guard isUsableSessionID(directoryID), isDirectory(directory) else {
             throw SessionParseError.invalidFormat("\(directoryID): not a session directory")
         }
         let pointer = try pointer(current)
@@ -345,7 +344,8 @@ enum MistralVibeUnifiedStore {
             take(entry)
         }
         let chunksDirectory = sessionDirectory.appendingPathComponent("chunks", isDirectory: true)
-        let references = ((manifest["projection_state"] as? [String: Any])?["chunks"] as? [Any]) ?? []
+        let references = isDirectory(chunksDirectory)
+            ? ((manifest["projection_state"] as? [String: Any])?["chunks"] as? [Any]) ?? [] : []
         for case let reference as String in references {
             guard isChunkReference(reference) else { continue }
             let url = chunksDirectory.appendingPathComponent(reference + ".json")
@@ -368,9 +368,9 @@ enum MistralVibeUnifiedStore {
             SessionParsing.string($0["path"])
         }) {
             let name = URL(fileURLWithPath: segment).lastPathComponent
-            let url = sessionDirectory.appendingPathComponent("journal", isDirectory: true)
-                .appendingPathComponent(name)
-            if name.hasSuffix(".jsonl"), MistralVibeSessionAdapter.isRegularFile(url) {
+            let journal = sessionDirectory.appendingPathComponent("journal", isDirectory: true)
+            let url = journal.appendingPathComponent(name)
+            if name.hasSuffix(".jsonl"), isDirectory(journal), MistralVibeSessionAdapter.isRegularFile(url) {
                 let after = pointer.snapshotSequence ?? .min
                 var records = 0
                 let completed = JSONLLineScanner.scanLines(in: url) { line in

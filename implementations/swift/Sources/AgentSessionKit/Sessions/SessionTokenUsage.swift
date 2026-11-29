@@ -56,6 +56,16 @@ public struct SessionTokenUsage: Hashable, Codable, Sendable {
         self.isSessionTotal = isSessionTotal
     }
 
+    /// The same record with `model` set.
+    func withModel(_ model: String?) -> SessionTokenUsage {
+        SessionTokenUsage(
+            timestamp: timestamp, model: model, modelProvider: modelProvider,
+            inputTokens: inputTokens, outputTokens: outputTokens,
+            cacheReadTokens: cacheReadTokens, cacheWriteTokens: cacheWriteTokens,
+            reasoningTokens: reasoningTokens, requestID: requestID, isSessionTotal: isSessionTotal
+        )
+    }
+
     /// Every token the call was billed for, cached or not.
     public var totalTokens: Int {
         inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens

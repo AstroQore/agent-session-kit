@@ -104,6 +104,27 @@ final class CursorAgentTranscriptTests: XCTestCase {
         })
     }
 
+    func testALinkedAgentTranscriptsDirectoryIsNotFollowed() throws {
+        // A transcript tree outside the store, reached through a link where
+        // `agent-transcripts` should be.
+        let outside = home.appendingPathComponent("outside/agent-transcripts/\(agentID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try conversation.joined(separator: "\n")
+            .write(to: outside.appendingPathComponent("\(agentID).jsonl"), atomically: true, encoding: .utf8)
+        let project = projects.appendingPathComponent("Users-example-p", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: project.appendingPathComponent("agent-transcripts"),
+            withDestinationURL: outside.deletingLastPathComponent()
+        )
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+        // Nor a linked projects root.
+        try FileManager.default.removeItem(at: projects)
+        try FileManager.default.createDirectory(at: projects.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: projects, withDestinationURL: home.appendingPathComponent("outside"))
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+    }
+
     func testAStoreWithTheSameAgentIDWinsOverItsTranscript() throws {
         try writeTranscript(lines: conversation)
         let other = "aaaa0000-1111-4222-8333-444455556666"

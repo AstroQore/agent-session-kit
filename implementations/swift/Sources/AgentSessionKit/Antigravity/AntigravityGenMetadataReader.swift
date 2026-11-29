@@ -9,15 +9,26 @@ import SQLite3
 /// The blob's shape was reverse-engineered against AntiGravity 2025
 /// builds with `protoc --decode_raw`; the fields we read live at:
 ///
-///   - `1.4.1` — constant system-prompt token count (1132 today),
-///     cached after the first turn
-///   - `1.4.2` — non-cached input tokens for this turn
-///   - `1.4.3` — output tokens for this turn
-///   - `1.4.5` — cumulative cache-read pool size (monotonically
-///     non-decreasing within a trajectory)
-///   - `1.4.9` — reasoning / "thinking" tokens — billed at output
-///     rate by Claude / Gemini, so callers fold into output
-///   - `1.4.10` — tool tokens — same as above
+///   - `1.4.1` — the model enum the usage belongs to
+///   - `1.4.2` — this request's fresh input: the prompt *less* what was
+///     read from the cache
+///   - `1.4.3` — this request's **total** output, thinking included
+///     (`1.4.9 + 1.4.10`)
+///   - `1.4.4` — cache-creation tokens, by the reference readers' naming;
+///     zero in every record examined, so unverified
+///   - `1.4.5` — cache-read tokens **for this request**. Not a running
+///     pool: it falls back to 0 when a request misses the cache, so it must
+///     never be differenced across turns
+///   - `1.4.9` — the reasoning ("thinking") part of `1.4.3`
+///   - `1.4.10` — the visible part of `1.4.3`
+///
+///   Checked against agy's own per-step `transcript_full.jsonl`
+///   (`input_tokens`, `cache_read_tokens`, `output_tokens`) for the same
+///   conversations: `1.4.2`, `1.4.5`, `1.4.3` equal them step for step, and
+///   `1.4.9 + 1.4.10 == 1.4.3` on every record. Earlier versions of this
+///   comment called `1.4.5` a cumulative pool and `1.4.10` "tool tokens";
+///   both readings were wrong, and adding `1.4.9` and `1.4.10` to `1.4.3`
+///   counts the output twice.
 ///   - `1.4.11` — the upstream request id (string), useful as a
 ///     dedupe key in the scan cache
 ///   - `1.9.4.1` / `1.9.4.2` — seconds + nanoseconds of the wall
@@ -40,17 +51,52 @@ import SQLite3
 public enum AntigravityGenMetadataReader {
     public struct Turn: Sendable, Equatable {
         public let date: Date
+        /// Fresh input for this request: the prompt less the cache read.
         public let inputTokens: Int
+        /// The whole output of this request, reasoning included. Bill this;
+        /// do not add `reasoningTokens` or `visibleOutputTokens` to it.
         public let outputTokens: Int
-        public let cumulativeCacheReadTokens: Int
-        public let thoughtsTokens: Int
-        public let toolTokens: Int
+        /// Tokens read from the cache by this request alone (`1.4.5`). Sum it
+        /// per request; never difference it across turns.
+        public let cacheReadTokens: Int
+        /// Cache-creation tokens (`1.4.4`), as the reference readers name the
+        /// field. Zero in every record examined, so the meaning is unverified.
+        public let cacheCreationTokens: Int
+        /// The reasoning part of `outputTokens` (`1.4.9`).
+        public let reasoningTokens: Int
+        /// The visible part of `outputTokens` (`1.4.10`).
+        public let visibleOutputTokens: Int
         public let requestId: String?
         public let model: String?
         /// Field-19 router alias retained as a safe display/pricing fallback
         /// while an opaque field-20 model enum has no learned label.
         public let routedModel: String?
 
+        public init(
+            date: Date,
+            inputTokens: Int,
+            outputTokens: Int,
+            cacheReadTokens: Int,
+            cacheCreationTokens: Int = 0,
+            reasoningTokens: Int,
+            visibleOutputTokens: Int,
+            requestId: String?,
+            model: String? = nil,
+            routedModel: String? = nil
+        ) {
+            self.date = date
+            self.inputTokens = inputTokens
+            self.outputTokens = outputTokens
+            self.cacheReadTokens = cacheReadTokens
+            self.cacheCreationTokens = cacheCreationTokens
+            self.reasoningTokens = reasoningTokens
+            self.visibleOutputTokens = visibleOutputTokens
+            self.requestId = requestId
+            self.model = model
+            self.routedModel = routedModel
+        }
+
+        @available(*, deprecated, renamed: "init(date:inputTokens:outputTokens:cacheReadTokens:cacheCreationTokens:reasoningTokens:visibleOutputTokens:requestId:model:routedModel:)")
         public init(
             date: Date,
             inputTokens: Int,
@@ -62,16 +108,28 @@ public enum AntigravityGenMetadataReader {
             model: String? = nil,
             routedModel: String? = nil
         ) {
-            self.date = date
-            self.inputTokens = inputTokens
-            self.outputTokens = outputTokens
-            self.cumulativeCacheReadTokens = cumulativeCacheReadTokens
-            self.thoughtsTokens = thoughtsTokens
-            self.toolTokens = toolTokens
-            self.requestId = requestId
-            self.model = model
-            self.routedModel = routedModel
+            self.init(
+                date: date, inputTokens: inputTokens, outputTokens: outputTokens,
+                cacheReadTokens: cumulativeCacheReadTokens, reasoningTokens: thoughtsTokens,
+                visibleOutputTokens: toolTokens, requestId: requestId, model: model, routedModel: routedModel
+            )
         }
+
+        /// The same per-request value as `cacheReadTokens`; it was never a
+        /// running total. Differencing it across turns under-counts.
+        @available(*, deprecated, renamed: "cacheReadTokens",
+                   message: "Per-request cache read, not a running total: sum it, never difference it.")
+        public var cumulativeCacheReadTokens: Int { cacheReadTokens }
+
+        /// Already inside `outputTokens`; adding it counts reasoning twice.
+        @available(*, deprecated, renamed: "reasoningTokens",
+                   message: "Already included in outputTokens; do not add it.")
+        public var thoughtsTokens: Int { reasoningTokens }
+
+        /// Not tool tokens: the visible output, already inside `outputTokens`.
+        @available(*, deprecated, renamed: "visibleOutputTokens",
+                   message: "The visible part of outputTokens, not tool tokens; do not add it.")
+        public var toolTokens: Int { visibleOutputTokens }
     }
 
     public enum ReadError: Error, Sendable {
@@ -216,9 +274,12 @@ public enum AntigravityGenMetadataReader {
 
         let input = Int(extractVarint(bytes: usage, fieldNumber: 2) ?? 0)
         let output = Int(extractVarint(bytes: usage, fieldNumber: 3) ?? 0)
-        let cache = Int(extractVarint(bytes: usage, fieldNumber: 5) ?? 0)
-        let thoughts = Int(extractVarint(bytes: usage, fieldNumber: 9) ?? 0)
-        let tool = Int(extractVarint(bytes: usage, fieldNumber: 10) ?? 0)
+        let cacheCreation = Int(extractVarint(bytes: usage, fieldNumber: 4) ?? 0)
+        let cacheRead = Int(extractVarint(bytes: usage, fieldNumber: 5) ?? 0)
+        let reasoning = Int(extractVarint(bytes: usage, fieldNumber: 9) ?? 0)
+        let visible = Int(extractVarint(bytes: usage, fieldNumber: 10) ?? 0)
+        // `1.4.3` is the total; a record that left it out still has its parts.
+        let total = max(output, reasoning + visible)
         let requestId = extractString(bytes: usage, fieldNumber: 11)
         // Field 19 is only the routed alias in recent AntiGravity builds
         // (`gemini-default`, `gemini-3.6-flash`, ...). The same turn also
@@ -249,10 +310,11 @@ public enum AntigravityGenMetadataReader {
         return Turn(
             date: date,
             inputTokens: input,
-            outputTokens: output,
-            cumulativeCacheReadTokens: cache,
-            thoughtsTokens: thoughts,
-            toolTokens: tool,
+            outputTokens: total,
+            cacheReadTokens: cacheRead,
+            cacheCreationTokens: cacheCreation,
+            reasoningTokens: reasoning,
+            visibleOutputTokens: visible,
             requestId: requestId,
             model: model,
             routedModel: modelLabel == nil && modelEnum != nil ? routedModel : nil

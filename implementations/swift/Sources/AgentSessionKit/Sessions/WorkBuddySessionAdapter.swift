@@ -93,8 +93,7 @@ public struct WorkBuddySessionAdapter: SessionProviderAdapter, SessionUsageRepor
     }
 
     static func isDirectory(_ url: URL) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        return values?.isSymbolicLink == false && values?.isDirectory == true
+        SessionParsing.isRealDirectory(url)
     }
 
     static func isRegularFile(_ url: URL) -> Bool {
@@ -450,13 +449,24 @@ public struct WorkBuddySessionAdapter: SessionProviderAdapter, SessionUsageRepor
         }
         var records: [SessionTokenUsage] = []
         var indexByMessage: [String: Int] = [:]
-        var lastModel: String?
+        // A reply's model, by its `messageId`. A usage with no model of its
+        // own takes one only from another line of the same reply — never from
+        // an earlier reply, which may have used a different model and would
+        // be priced as one.
+        var modelByMessage: [String: String] = [:]
         let completed = JSONLLineScanner.forEachLine(in: fileURL) { line in
             guard let object = SessionParsing.json(line),
                   let providerData = object["providerData"] as? [String: Any]
             else { return }
             let model = SessionParsing.firstString(providerData["model"], providerData["requestModelId"])
-            if let model { lastModel = model }
+            let messageID = SessionParsing.string(providerData["messageId"])
+            if let model, let messageID {
+                modelByMessage[messageID] = modelByMessage[messageID] ?? model
+                // A model named after the usage line of the same reply.
+                if let index = indexByMessage[messageID], records[index].model == nil {
+                    records[index] = records[index].withModel(model)
+                }
+            }
             guard let usage = providerData["usage"] as? [String: Any] else { return }
             let input = SessionParsing.int(usage["inputTokens"]) ?? SessionParsing.int(usage["input_tokens"]) ?? 0
             let output = SessionParsing.int(usage["outputTokens"]) ?? SessionParsing.int(usage["output_tokens"]) ?? 0
@@ -464,10 +474,9 @@ public struct WorkBuddySessionAdapter: SessionProviderAdapter, SessionUsageRepor
                 + Self.sum(usage["input_tokens_details"], "cached_tokens")
             let written = SessionParsing.int(usage["cacheCreationTokens"])
                 ?? SessionParsing.int(usage["cache_creation_input_tokens"]) ?? 0
-            let messageID = SessionParsing.string(providerData["messageId"])
             let record = SessionTokenUsage(
                 timestamp: SessionParsing.date(object["timestamp"]),
-                model: model ?? lastModel,
+                model: model ?? messageID.flatMap { modelByMessage[$0] },
                 inputTokens: max(0, input - cached - written),
                 outputTokens: output,
                 cacheReadTokens: cached,

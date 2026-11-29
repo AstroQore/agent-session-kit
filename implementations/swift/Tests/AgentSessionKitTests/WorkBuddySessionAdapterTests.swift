@@ -170,6 +170,34 @@ final class WorkBuddySessionAdapterTests: XCTestCase {
         XCTAssertEqual(usage[0].model, "hunyuan-t2")
     }
 
+    func testAUsageWithoutAModelTakesOnlyItsOwnRepliesModel() throws {
+        let id = "44444444-aaaa-4bbb-8ccc-000000000003"
+        let lines = [
+            line(["type": "message", "role": "assistant", "content": "a",
+                  "providerData": ["messageId": "m1", "model": "model-a", "usage": ["inputTokens": 10, "outputTokens": 1]]]),
+            // Another reply, no model anywhere on it: unknown, not model-a.
+            line(["type": "function_call", "name": "x", "callId": "c",
+                  "providerData": ["messageId": "m2", "usage": ["inputTokens": 20, "outputTokens": 2]]]),
+            // A third reply whose model is named on a later line of the same reply.
+            line(["type": "function_call", "name": "y", "callId": "d",
+                  "providerData": ["messageId": "m3", "usage": ["inputTokens": 30, "outputTokens": 3]]]),
+            line(["type": "message", "role": "assistant", "content": "c",
+                  "providerData": ["messageId": "m3", "requestModelId": "model-c"]])
+        ]
+        let usage = try adapter.tokenUsage(fileURL: try log(id: id, lines: lines))
+        XCTAssertEqual(usage.map(\.requestID), ["m1", "m2", "m3"])
+        XCTAssertEqual(usage.map(\.model), ["model-a", nil, "model-c"])
+    }
+
+    func testALinkedProjectsDirectoryIsNotFollowed() throws {
+        let url = try log()
+        let projects = url.deletingLastPathComponent().deletingLastPathComponent()
+        let outside = home.appendingPathComponent("outside-projects")
+        try FileManager.default.moveItem(at: projects, to: outside)
+        try FileManager.default.createSymbolicLink(at: projects, withDestinationURL: outside)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+    }
+
     func testCodeBuddyLogsAreTheirOwnHarnessAndSubagentsAreNotListed() throws {
         let url = try log(".codebuddy", id: "0c0debdd-0000-4000-8000-00000000c0de")
         let sub = url.deletingPathExtension().appendingPathComponent("subagents", isDirectory: true)

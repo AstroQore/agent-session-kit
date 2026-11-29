@@ -114,6 +114,20 @@ final class DeepSeekHarnessSessionAdapterTests: XCTestCase {
         XCTAssertNil(DeepSeekHarnessSessionAdapter.formatVersion(ofFileName: "session.lock"))
     }
 
+    func testLinkedProjectAndRootDirectoriesAreNotFollowed() throws {
+        let real = try write([header()] + conversation())
+        let outside = home.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.moveItem(at: real.deletingLastPathComponent().deletingLastPathComponent(), to: outside)
+        try FileManager.default.createSymbolicLink(
+            at: home.appendingPathComponent(".dsh/sessions/--Users-example-proj--"), withDestinationURL: outside
+        )
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".dsh/sessions"))
+        try FileManager.default.createSymbolicLink(at: home.appendingPathComponent(".dsh/sessions"),
+                                                   withDestinationURL: home.appendingPathComponent("elsewhere"))
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+    }
+
     // MARK: - Metadata
 
     func testMetadataFromAMultiFrameCompressedLog() throws {
@@ -193,6 +207,41 @@ final class DeepSeekHarnessSessionAdapterTests: XCTestCase {
         let document = try adapter.parseTranscript(fileURL: url)
         XCTAssertEqual(document.messages.first?.text, "Tidy the build script")
         XCTAssertFalse(try adapter.tokenUsage(fileURL: url).contains { $0.inputTokens == 999 })
+    }
+
+    func testAForkWhosePrefixOutrunsTheMetadataBudgetClaimsNothingOfItsSource() throws {
+        // More inherited events than a metadata walk reads: the walk stops
+        // inside the seed and must not report the source's facts.
+        var seed = [user(1, "Parent prompt"), assistant(2, [["type": "text", "text": "Parent reply"]], model: "parent-model"),
+                    event("session/title", 3, ["title": "Parent title"])]
+        for seq in 4..<(DeepSeekHarnessSessionAdapter.maxMetadataLines + 10) {
+            seed.append(event("step/start", seq, ["turn": 1]))
+        }
+        let end = DeepSeekHarnessSessionAdapter.maxMetadataLines + 10
+        let url = try write([header(seeded: true)] + seed + [event("session/end-seed", end, ["inherited": true])]
+                            + conversation(from: end + 1))
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertNil(summary.title)
+        XCTAssertNil(summary.model)
+        XCTAssertNil(summary.summary)
+        // A full read gets past the seed and sees only the fork's own turn.
+        XCTAssertEqual(try adapter.parseTranscript(fileURL: url).messages.first?.text, "Tidy the build script")
+    }
+
+    func testAHalfWrittenSeedYieldsNothing() throws {
+        let seed = [user(1, "Parent prompt"), assistant(2, [["type": "text", "text": "Parent reply"]]),
+                    event("session/title", 3, ["title": "Parent title"])]
+        let url = try write([header(seeded: true)] + seed)
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertNil(summary.title)
+        XCTAssertNil(summary.model)
+        XCTAssertEqual(try adapter.parseTranscript(fileURL: url).messages, [])
+        XCTAssertEqual(try adapter.tokenUsage(fileURL: url), [])
+        // Before format 2: an event without a seq is not trusted to be past the seed.
+        let old = try write([header(version: 1, seeded: true, seedLength: 50),
+                             line(["type": "session/title", "time": 1, "data": ["title": "Parent title"]]),
+                             user(3, "Parent prompt")], id: sessionID, name: "session.v1.jsonl")
+        XCTAssertNil(try adapter.extractMetadata(fileURL: old).title)
     }
 
     // MARK: - Usage

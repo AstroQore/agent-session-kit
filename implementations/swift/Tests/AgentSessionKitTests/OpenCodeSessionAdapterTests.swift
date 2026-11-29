@@ -194,6 +194,15 @@ final class OpenCodeSessionAdapterTests: XCTestCase {
         XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
     }
 
+    func testALinkedStoreDirectoryIsIgnored() throws {
+        try makeDatabase(Self.v1Schema + sessionRow("ses_a"))
+        let directory = database.deletingLastPathComponent()
+        let outside = home.appendingPathComponent("outside-opencode")
+        try FileManager.default.moveItem(at: directory, to: outside)
+        try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: outside)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+    }
+
     func testFingerprintMovesOnlyForTheSessionThatChanged() throws {
         try makeDatabase(Self.v1Schema + sessionRow("ses_a") + sessionRow("ses_b") + v1Conversation(session: "ses_a"))
         let a = adapter.changeFingerprint(fileURL: locator("ses_a"))

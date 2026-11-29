@@ -82,7 +82,9 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
 
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
         let database = Self.databaseURL(homeDirectory: homeDirectory)
-        guard Self.isRegularFile(database) else { return [] }
+        guard SessionParsing.isRealDirectory(database.deletingLastPathComponent()),
+              Self.isRegularFile(database)
+        else { return [] }
         let ids = LiveSQLiteReader.read(at: database) { handle in
             try Self.sessionIDs(handle)
         } ?? []
