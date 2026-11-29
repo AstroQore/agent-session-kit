@@ -29,7 +29,7 @@ public final class SessionLogByteReader {
     }
 
     /// `nil` when the file cannot be opened. The format is decided by the
-    /// name: a `.zst` suffix means zstd, anything else is read as-is.
+    /// name: a `.zst` or `.zstd` suffix means zstd, anything else is read as-is.
     public init?(url: URL) {
         self.url = url
         if Self.isCompressedName(url.lastPathComponent) {
@@ -43,9 +43,11 @@ public final class SessionLogByteReader {
 
     deinit { close() }
 
-    /// `rollout-…jsonl.zst` and any other `.zst`-suffixed log.
+    /// `rollout-…jsonl.zst` and any other `.zst`-suffixed log, and
+    /// DeepSeek Harness's `session.v<N>.jsonl.zstd` (the same zstd framing,
+    /// frames appended a batch at a time).
     public static func isCompressedName(_ name: String) -> Bool {
-        name.hasSuffix(".zst")
+        name.hasSuffix(".zst") || name.hasSuffix(".zstd")
     }
 
     /// Up to `count` bytes, `nil` at end of file.

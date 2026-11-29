@@ -627,18 +627,22 @@ public actor SessionIndexStore {
 
     private static func confirmMissing(_ candidates: [StaleFile]) -> [StaleFile] {
         var confirmed: [StaleFile] = []
-        var databaseRows: [URL: [(file: StaleFile, id: String)]] = [:]
+        var databaseRows: [DatabaseKey: [(file: StaleFile, id: String)]] = [:]
         for file in candidates {
             guard !Task.isCancelled else { return [] }
-            if file.provider == .devin {
-                if let locator = DevinSessionAdapter.locate(URL(fileURLWithPath: file.path)) {
-                    databaseRows[locator.database, default: []].append((file, locator.sessionID))
+            if let provider = file.provider,
+               SessionStoreLocator.isDatabaseBacked(provider)
+                || SessionStoreLocator.isRowLocator(provider: provider, url: URL(fileURLWithPath: file.path)) {
+                if let locator = SessionStoreLocator.locate(provider: provider, url: URL(fileURLWithPath: file.path)) {
+                    databaseRows[DatabaseKey(provider: provider, database: locator.database), default: []]
+                        .append((file, locator.sessionID))
                 }
             } else if missingFile(at: file.path) {
                 confirmed.append(file)
             }
         }
-        for (database, rows) in databaseRows {
+        for (key, rows) in databaseRows {
+            let database = key.database
             guard !Task.isCancelled else { return [] }
             if missingFile(at: database.path) {
                 confirmed.append(contentsOf: rows.map(\.file))
@@ -646,14 +650,21 @@ public actor SessionIndexStore {
                       let missing = LiveSQLiteReader.read(at: database, snapshotFallback: false, { handle in
                           try rows.compactMap { row in
                               try Task.checkCancellation()
-                              let session = try DevinSessionAdapter.sessionRow(handle, sessionID: row.id)
-                              return session?.isHidden == false ? nil : row.file
+                              let listed = try SessionStoreLocator.sessionIsListed(
+                                  provider: key.provider, handle: handle, sessionID: row.id
+                              )
+                              return listed ? nil : row.file
                           }
                       }) {
                 confirmed.append(contentsOf: missing)
             }
         }
         return confirmed
+    }
+
+    private struct DatabaseKey: Hashable {
+        let provider: SessionProvider
+        let database: URL
     }
 
     private static func missingFile(at path: String) -> Bool {
@@ -958,6 +969,42 @@ public actor SessionIndexStore {
             projectExcludes: projectExcludes
         )
 
+        return try interruptible {
+            try collectHits(needle: needle, scope: scope, scopes: scopes, cap: cap)
+        }
+    }
+
+    /// Runs `body` with a SQLite progress handler that aborts the statement
+    /// in flight once the calling task is cancelled, then throws
+    /// `CancellationError` instead of returning a partial result.
+    ///
+    /// A one- or two-character query cannot use the trigram index and scans
+    /// `session_messages` with `LIKE`; on a large index that is the one query
+    /// here slow enough to outlive the keystroke that started it. The handler
+    /// runs on the actor's own thread inside `sqlite3_step`, so it reads the
+    /// same task's cancellation flag and costs a branch every few thousand
+    /// virtual-machine steps.
+    private func interruptible<T>(_ body: () throws -> T) throws -> T {
+        try Task.checkCancellation()
+        guard let database else { throw SessionIndexError.statement }
+        sqlite3_progress_handler(database, Self.cancellationCheckInterval, { _ in
+            Task.isCancelled ? 1 : 0
+        }, nil)
+        defer { sqlite3_progress_handler(database, 0, nil, nil) }
+        let value = try body()
+        try Task.checkCancellation()
+        return value
+    }
+
+    /// SQLite virtual-machine instructions between cancellation checks.
+    static let cancellationCheckInterval: Int32 = 4_096
+
+    private func collectHits(
+        needle: String,
+        scope: Scope,
+        scopes: Set<SessionSearchScope>,
+        cap: Int
+    ) throws -> [SessionSearchHit] {
         var hits: [SessionSearchHit] = []
         var seen: Set<Int64> = []
         if scopes.contains(where: { $0.messageRole != nil }) {
@@ -980,7 +1027,8 @@ public actor SessionIndexStore {
     /// The trigram tokenizer indexes three-character sequences, so a
     /// one- or two-character query has nothing to match against. Those
     /// fall back to a bounded `LIKE` scan, which is slow in principle and
-    /// fine in practice at this table's size.
+    /// fine in practice at this table's size — and cancellable: a caller
+    /// that cancels its task interrupts the scan (see `interruptible`).
     static let minimumTrigramLength = 3
     private static let likeScanLimit = 200
 

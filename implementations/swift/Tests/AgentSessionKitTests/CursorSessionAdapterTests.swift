@@ -270,7 +270,8 @@ final class CursorSessionAdapterTests: XCTestCase {
         )
         let found = Set(adapter.discoverSessionFiles(homeDirectory: home.path).map(SessionTestPaths.canonical))
         XCTAssertEqual(found, [SessionTestPaths.canonical(first), SessionTestPaths.canonical(second)])
-        XCTAssertEqual(adapter.roots(homeDirectory: home.path).count, 1)
+        // `chats/` and, since 2026-10, `projects/` (agent transcripts).
+        XCTAssertEqual(adapter.roots(homeDirectory: home.path).count, 2)
     }
 
     func testDiscoveryToleratesAMissingChatsDirectory() {

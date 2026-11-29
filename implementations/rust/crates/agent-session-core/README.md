@@ -52,8 +52,11 @@ let recent = reader.list(&SessionListFilter { limit: 20, ..Default::default() })
 | Contract | Value |
 | --- | --- |
 | Index schema version | `PRAGMA user_version = 5` (any other value ⇒ refuse) |
-| Provider raw values | `claude`, `claudeCowork`, `codex`, `grok`, `cursor`, `gemini`, `antigravity`, `grokBot`, `muse`, `devin`, `mistralVibe`, `museAgent` |
-| Harness display names | `Codex`, `ChatGPT Work`, `Claude Code`, `Claude Cowork`, `Gemini CLI`, `AntiGravity`, `Grok Build`, `Cursor`, `Grok Bot`, `Muse Code`, `Devin`, `Mistral Vibe`, `Muse` |
+| Provider raw values | `claude`, `claudeCowork`, `codex`, `grok`, `cursor`, `gemini`, `antigravity`, `grokBot`, `muse`, `devin`, `mistralVibe`, `museAgent`, `deepSeekHarness`, `openCode`, `workBuddy` (checked against `contracts/providers/session-providers.json`) |
+| Harness display names | `Codex`, `ChatGPT Work`, `Claude Code`, `Claude Cowork`, `Gemini CLI`, `AntiGravity`, `Grok Build`, `Cursor`, `Grok Bot`, `Muse Code`, `Devin`, `Mistral Vibe`, `Muse`, `DeepSeek Harness`, `OpenCode`, `WorkBuddy`, `CodeBuddy Code` |
 | Index timestamps | Unix epoch seconds (INTEGER) |
 | FTS query | one double-quoted phrase, `""` escaping; needles < 3 chars use escaped `LIKE` |
-| Resume validation | uuid charset for claude/codex/cursor/antigravity/grokBot/muse/mistralVibe ids; `[A-Za-z0-9._-]` for grok/gemini/devin/museAgent; max 200 chars |
+| Resume validation | uuid charset for claude/codex/cursor/antigravity/grokBot/muse/mistralVibe ids; `[A-Za-z0-9._-]` for grok/gemini/devin/museAgent/deepSeekHarness/openCode/workBuddy; max 200 chars |
+| Resume commands | as Swift; `opencode --session <id>`; none for deepSeekHarness and workBuddy |
+| Sub-agent rows | `provider_variant` `subagent:<parent id>` → `SessionSummary::parent_session_id()` |
+| Placeholder titles | `SessionProvider::placeholder_title`, `SessionSummary::has_placeholder_title()` |

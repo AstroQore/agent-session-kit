@@ -81,7 +81,7 @@ final class SessionResumeCommandBuilderTests: XCTestCase {
 
     func testEveryProviderIsAccountedFor() {
         let resumable: Set<SessionProvider> = [
-            .claude, .codex, .grok, .gemini, .antigravity, .muse, .devin, .mistralVibe
+            .claude, .codex, .grok, .gemini, .antigravity, .muse, .devin, .mistralVibe, .openCode
         ]
         for provider in SessionProvider.allCases {
             let command = try? SessionResumeCommandBuilder.command(

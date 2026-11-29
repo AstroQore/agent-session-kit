@@ -203,7 +203,8 @@ final class SessionDeleterTests: XCTestCase {
         }
         XCTAssertEqual(
             Set(SessionProvider.allCases.filter { !$0.supportsDeletion }),
-            [.antigravity, .cursor, .claudeCowork, .grokBot, .muse, .devin, .mistralVibe, .museAgent]
+            [.antigravity, .cursor, .claudeCowork, .grokBot, .muse, .devin, .mistralVibe, .museAgent,
+             .deepSeekHarness, .openCode, .workBuddy]
         )
     }
 

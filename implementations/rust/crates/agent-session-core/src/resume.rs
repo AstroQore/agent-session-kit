@@ -34,14 +34,18 @@ pub fn command(
         SessionProvider::Muse => Ok(format!("muse resume {id}")),
         SessionProvider::Devin => Ok(format!("devin --resume {id}")),
         SessionProvider::MistralVibe => Ok(format!("vibe --resume {id}")),
+        SessionProvider::OpenCode => Ok(format!("opencode --session {id}")),
         SessionProvider::ClaudeCowork
         | SessionProvider::Cursor
         | SessionProvider::GrokBot
-        | SessionProvider::MuseAgent => {
+        | SessionProvider::MuseAgent
+        | SessionProvider::DeepSeekHarness
+        | SessionProvider::WorkBuddy => {
             // Cowork runs inside Claude.app and Cursor's agents inside Cursor;
             // neither publishes a "reopen this conversation" command. Grok Bot
             // has no CLI at all, and Muse's agent runs in a VM on Meta's
-            // servers.
+            // servers. DeepSeek Harness documents `--resume` only for an
+            // optional terminal profile that may not be installed.
             Err(SessionCoreError::ResumeUnavailable)
         }
     }
@@ -94,7 +98,10 @@ fn is_valid(id: &str, provider: SessionProvider) -> bool {
         SessionProvider::Grok
         | SessionProvider::Gemini
         | SessionProvider::Devin
-        | SessionProvider::MuseAgent => id
+        | SessionProvider::MuseAgent
+        | SessionProvider::DeepSeekHarness
+        | SessionProvider::OpenCode
+        | SessionProvider::WorkBuddy => id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
     }
@@ -150,6 +157,26 @@ mod tests {
             .unwrap(),
             "vibe --resume 5c0ffee1-7a1b-4c2d-8e3f-0123456789ab"
         );
+    }
+
+    #[test]
+    fn new_providers_resume_or_refuse_like_swift() {
+        assert_eq!(
+            command(SessionProvider::OpenCode, "ses_0000example0000Ab", None).unwrap(),
+            "opencode --session ses_0000example0000Ab"
+        );
+        assert!(matches!(
+            command(
+                SessionProvider::DeepSeekHarness,
+                "session-5c0ffee1-7a1b-4c2d-8e3f-0123456789ab",
+                None
+            ),
+            Err(SessionCoreError::ResumeUnavailable)
+        ));
+        assert!(matches!(
+            command(SessionProvider::OpenCode, "ses_x; rm -rf /", None),
+            Err(SessionCoreError::InvalidSessionId)
+        ));
     }
 
     #[test]

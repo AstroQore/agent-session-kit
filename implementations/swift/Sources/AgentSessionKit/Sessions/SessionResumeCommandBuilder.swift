@@ -53,13 +53,18 @@ public enum SessionResumeCommandBuilder {
             return "devin --resume \(id)"
         case .mistralVibe:
             return "vibe --resume \(id)"
-        case .claudeCowork, .cursor, .grokBot, .museAgent:
+        case .openCode:
+            return "opencode --session \(id)"
+        case .claudeCowork, .cursor, .grokBot, .museAgent, .deepSeekHarness, .workBuddy:
             // Cowork runs inside Claude.app and Cursor's agents inside
             // Cursor; neither publishes a "reopen this conversation"
             // command, and inventing one would hand the user a line that
             // silently starts a *new* session. Grok Bot goes further: the
             // conversation runs on xAI's servers and there is no CLI at all,
-            // and Muse's agent runs in a VM on Meta's servers.
+            // and Muse's agent runs in a VM on Meta's servers. DeepSeek
+            // Harness documents `--resume` only for an optional terminal
+            // profile that may not be installed; a line that fails on a stock
+            // install is not offered.
             throw SessionResumeError.resumeUnavailable
         }
     }
@@ -88,9 +93,10 @@ public enum SessionResumeCommandBuilder {
         switch provider {
         case .claude, .claudeCowork, .codex, .cursor, .antigravity, .grokBot, .muse, .mistralVibe:
             return id.unicodeScalars.allSatisfy { uuidCharacters.contains($0) }
-        case .grok, .gemini, .devin, .museAgent:
+        case .grok, .gemini, .devin, .museAgent, .deepSeekHarness, .openCode, .workBuddy:
             // Devin names a session with a word pair (`quiet-harbor`), not a UUID;
-            // Muse's is its cache file's stem (`hatch-main`).
+            // Muse's is its cache file's stem (`hatch-main`); DeepSeek Harness's
+            // is `session-<uuid>`, OpenCode's `ses_<base62>`.
             return id.unicodeScalars.allSatisfy { looseCharacters.contains($0) }
         }
     }

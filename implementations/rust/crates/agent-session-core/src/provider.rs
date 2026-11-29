@@ -29,10 +29,16 @@ pub enum SessionProvider {
     MistralVibe,
     #[serde(rename = "museAgent")]
     MuseAgent,
+    #[serde(rename = "deepSeekHarness")]
+    DeepSeekHarness,
+    #[serde(rename = "openCode")]
+    OpenCode,
+    #[serde(rename = "workBuddy")]
+    WorkBuddy,
 }
 
 impl SessionProvider {
-    pub const ALL: [SessionProvider; 12] = [
+    pub const ALL: [SessionProvider; 15] = [
         SessionProvider::Claude,
         SessionProvider::ClaudeCowork,
         SessionProvider::Codex,
@@ -45,6 +51,9 @@ impl SessionProvider {
         SessionProvider::Devin,
         SessionProvider::MistralVibe,
         SessionProvider::MuseAgent,
+        SessionProvider::DeepSeekHarness,
+        SessionProvider::OpenCode,
+        SessionProvider::WorkBuddy,
     ];
 
     /// Storage raw value — identical to Swift's `rawValue`.
@@ -62,6 +71,9 @@ impl SessionProvider {
             SessionProvider::Devin => "devin",
             SessionProvider::MistralVibe => "mistralVibe",
             SessionProvider::MuseAgent => "museAgent",
+            SessionProvider::DeepSeekHarness => "deepSeekHarness",
+            SessionProvider::OpenCode => "openCode",
+            SessionProvider::WorkBuddy => "workBuddy",
         }
     }
 
@@ -87,6 +99,24 @@ impl SessionProvider {
             SessionProvider::Devin => "Devin",
             SessionProvider::MistralVibe => "Mistral Vibe",
             SessionProvider::MuseAgent => "Muse",
+            SessionProvider::DeepSeekHarness => "DeepSeek Harness",
+            SessionProvider::OpenCode => "OpenCode",
+            // A `~/.codebuddy` session carries the "CodeBuddy Code" harness
+            // in its own row; this is the provider default.
+            SessionProvider::WorkBuddy => "WorkBuddy",
+        }
+    }
+
+    /// The stand-in title the Swift adapters write when a store gave them
+    /// nothing to show, or `None` for a provider that has none. Mirrors
+    /// Swift `SessionSummary.placeholderTitle(provider:sessionID:)`.
+    pub fn placeholder_title(self, session_id: &str) -> Option<String> {
+        let head = session_id.split('-').next().unwrap_or(session_id);
+        let head: String = head.chars().take(8).collect();
+        match self {
+            SessionProvider::Antigravity => Some(format!("Conversation {head}…")),
+            SessionProvider::Cursor => Some(format!("Agent {head}…")),
+            _ => None,
         }
     }
 
@@ -156,8 +186,85 @@ mod tests {
             SessionProvider::Devin,
             SessionProvider::MistralVibe,
             SessionProvider::MuseAgent,
+            SessionProvider::DeepSeekHarness,
+            SessionProvider::OpenCode,
+            SessionProvider::WorkBuddy,
         ] {
             assert!(!provider.supports_deletion(), "{provider:?}");
         }
+    }
+}
+
+/// `contracts/providers/session-providers.json` is the shared naming
+/// contract; Swift's `SessionProviderContractTests` reads the same file.
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crate::resume;
+
+    fn contract() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../../../contracts/providers/session-providers.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn providers_match_the_contract() {
+        let contract = contract();
+        let providers = contract["providers"].as_array().unwrap();
+        let raw: Vec<&str> = providers
+            .iter()
+            .map(|p| p["rawValue"].as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = SessionProvider::ALL.iter().map(|p| p.raw_value()).collect();
+        assert_eq!(ours, raw);
+
+        let harnesses = contract["harnesses"].as_array().unwrap();
+        for entry in providers {
+            let provider = SessionProvider::from_raw(entry["rawValue"].as_str().unwrap()).unwrap();
+            let harness_raw = entry["defaultHarness"].as_str().unwrap();
+            let display = harnesses
+                .iter()
+                .find(|h| h["rawValue"].as_str() == Some(harness_raw))
+                .and_then(|h| h["displayName"].as_str())
+                .unwrap();
+            assert_eq!(provider.default_harness(), display, "{provider:?}");
+            assert_eq!(
+                provider.supports_deletion(),
+                entry["supportsDeletion"].as_bool().unwrap(),
+                "{provider:?}"
+            );
+
+            let uuid = entry["sessionIDCharset"].as_str() == Some("uuid");
+            let probe = if uuid {
+                "6529ee47-1111-2222-3333-444455556666"
+            } else {
+                "ses_A.b-1"
+            };
+            let variant = (provider == SessionProvider::Antigravity)
+                .then_some(resume::ANTIGRAVITY_CLI_VARIANT);
+            let expected = entry["resume"].as_str().map(|r| r.replace("{id}", probe));
+            assert_eq!(
+                resume::command(provider, probe, variant).ok(),
+                expected,
+                "{provider:?}"
+            );
+            if uuid {
+                assert!(resume::command(provider, "ses_A", variant).is_err());
+            }
+            let placeholder = entry["placeholderTitle"]
+                .as_str()
+                .map(|t| t.replace("{id8}", "6529ee47"));
+            assert_eq!(
+                provider.placeholder_title("6529ee47-1111-2222"),
+                placeholder,
+                "{provider:?}"
+            );
+        }
+        assert_eq!(
+            contract["subagentVariantPrefix"].as_str(),
+            Some(crate::index::SUBAGENT_VARIANT_PREFIX)
+        );
     }
 }

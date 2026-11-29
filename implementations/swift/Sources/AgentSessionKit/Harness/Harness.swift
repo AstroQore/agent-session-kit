@@ -16,12 +16,16 @@ import Foundation
 /// | Gemini CLI     | Google AI  | `~/.gemini/tmp/*/chats/session-*.jsonl`                      |
 /// | AntiGravity    | Google AI  | `~/.gemini/antigravity{,-cli,-ide}/conversations`            |
 /// | Grok Build     | xAI        | `~/.grok/sessions/**/updates.jsonl`                          |
-/// | Cursor         | Anysphere  | `~/.cursor/chats/**/store.db`                                |
+/// | Cursor         | Anysphere  | `~/.cursor/chats/**/store.db`, `~/.cursor/projects/*/agent-transcripts/<id>/<id>.jsonl` |
 /// | Grok Bot       | xAI        | `~/Library/Application Support/Grok Bot/sand-client-persistence` — a cloud cache: conversations only, no model |
 /// | Muse Code      | Meta AI    | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`  |
 /// | Muse           | Meta AI    | `~/Library/Caches/ConversationCache/hatch-*.json` — a cloud cache: conversations only, no model |
 /// | Devin          | Cognition  | `~/.local/share/devin/cli/sessions.db` — one database, every session a row |
-/// | Mistral Vibe   | Mistral AI | `~/.vibe/logs/session/session_*/{meta.json,messages.jsonl}`    |
+/// | Mistral Vibe   | Mistral AI | `~/.vibe/logs/session/session_*/{meta.json,messages.jsonl}`, `~/.vibe/logs/session/unified/<id>/` |
+/// | DeepSeek Harness | DeepSeek | `~/.dsh/sessions/<cwd>/<session id>/session[.v<N>].jsonl[.zstd]` |
+/// | WorkBuddy      | Tencent    | `~/.workbuddy{,-ai}/workbuddy.db` rows, `~/.workbuddy{,-ai}/projects/**/<id>.jsonl` |
+/// | CodeBuddy Code | Tencent    | `~/.codebuddy/projects/**/<id>.jsonl`                         |
+/// | OpenCode       | Anomaly    | `~/.local/share/opencode/opencode.db` — one database, every session a row |
 ///
 /// Renaming a harness is one edit here, not a hunt across a UI.
 public enum HarnessCatalog {
@@ -52,6 +56,17 @@ public enum HarnessCatalog {
     public static let devin = "Devin"
     /// Mistral AI's terminal coding agent, the `vibe` CLI.
     public static let mistralVibe = "Mistral Vibe"
+    /// DeepSeek's agent harness: the `dsh` CLI and the DeepSeek Harness
+    /// desktop app, which runs that CLI's runtime. Both write the one
+    /// session tree, so they are one harness.
+    public static let deepSeekHarness = "DeepSeek Harness"
+    /// The `opencode` terminal agent and the OpenCode desktop app, which
+    /// share one session database.
+    public static let openCode = "OpenCode"
+    /// Tencent's WorkBuddy desktop agent, China and international builds.
+    public static let workBuddy = "WorkBuddy"
+    /// Tencent's CodeBuddy Code CLI, which keeps sessions as WorkBuddy does.
+    public static let codeBuddy = "CodeBuddy Code"
 }
 
 /// The local harness a session or usage event came from — the unit every
@@ -77,6 +92,10 @@ public enum Harness: String, CaseIterable, Codable, Sendable, Hashable {
     case museAgent
     case devin
     case mistralVibe
+    case deepSeekHarness
+    case openCode
+    case workBuddy
+    case codeBuddy
 
     public var displayName: String {
         switch self {
@@ -93,6 +112,10 @@ public enum Harness: String, CaseIterable, Codable, Sendable, Hashable {
         case .museAgent:    HarnessCatalog.museAgent
         case .devin:        HarnessCatalog.devin
         case .mistralVibe:  HarnessCatalog.mistralVibe
+        case .deepSeekHarness: HarnessCatalog.deepSeekHarness
+        case .openCode:     HarnessCatalog.openCode
+        case .workBuddy:    HarnessCatalog.workBuddy
+        case .codeBuddy:    HarnessCatalog.codeBuddy
         }
     }
 }

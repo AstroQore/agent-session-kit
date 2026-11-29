@@ -8,7 +8,7 @@ import Foundation
 /// ChatGPT Work depending on its `originator`), which is why every summary
 /// also carries a `harness`.
 ///
-/// Eight providers are listed and readable but never deletable, because
+/// Eleven providers are listed and readable but never deletable, because
 /// another running app — or, for Grok Bot and Muse, a server — owns the store; see
 /// `supportsDeletion`.
 public enum SessionProvider: String, Codable, Sendable, CaseIterable, Hashable {
@@ -24,6 +24,9 @@ public enum SessionProvider: String, Codable, Sendable, CaseIterable, Hashable {
     case devin
     case mistralVibe
     case museAgent
+    case deepSeekHarness
+    case openCode
+    case workBuddy
 
     public var displayName: String {
         switch self {
@@ -39,12 +42,16 @@ public enum SessionProvider: String, Codable, Sendable, CaseIterable, Hashable {
         case .devin: return HarnessCatalog.devin
         case .mistralVibe: return HarnessCatalog.mistralVibe
         case .museAgent: return HarnessCatalog.museAgent
+        case .deepSeekHarness: return HarnessCatalog.deepSeekHarness
+        case .openCode: return HarnessCatalog.openCode
+        case .workBuddy: return HarnessCatalog.workBuddy
         }
     }
 
     /// The harness a session of this provider belongs to unless the file
-    /// itself says otherwise. Only Codex has a second answer: a rollout
-    /// whose `originator` is `codex_work_desktop` is ChatGPT Work.
+    /// itself says otherwise. Codex has a second answer — a rollout whose
+    /// `originator` is `codex_work_desktop` is ChatGPT Work — and so does
+    /// WorkBuddy: a session under `~/.codebuddy` is CodeBuddy Code's.
     public var defaultHarness: Harness {
         switch self {
         case .claude: return .claudeCode
@@ -59,6 +66,9 @@ public enum SessionProvider: String, Codable, Sendable, CaseIterable, Hashable {
         case .devin: return .devin
         case .mistralVibe: return .mistralVibe
         case .museAgent: return .museAgent
+        case .deepSeekHarness: return .deepSeekHarness
+        case .openCode: return .openCode
+        case .workBuddy: return .workBuddy
         }
     }
 
@@ -75,14 +85,18 @@ public enum SessionProvider: String, Codable, Sendable, CaseIterable, Hashable {
     /// Mistral Vibe's session directories, which the CLI indexes, leases,
     /// and nests sub-agent sessions inside, and Muse's conversation cache,
     /// which the running app rewrites and whose conversations live on Meta's
-    /// servers.
+    /// servers, DeepSeek Harness's session directories, which a running
+    /// `dsh` holds a `session.lock` inside and whose forks replay a parent's
+    /// events, and OpenCode's sessions, which are rows in one database the
+    /// app and the CLI hold open.
     /// The adapters fail closed with
     /// `SessionDeleteError.providerIsReadOnly`; this is the same fact
     /// stated where a UI can ask it before offering the action.
     public var supportsDeletion: Bool {
         switch self {
         case .claude, .codex, .grok, .gemini: return true
-        case .claudeCowork, .cursor, .antigravity, .grokBot, .muse, .devin, .mistralVibe, .museAgent:
+        case .claudeCowork, .cursor, .antigravity, .grokBot, .muse, .devin, .mistralVibe, .museAgent,
+             .deepSeekHarness, .openCode, .workBuddy:
             return false
         }
     }
@@ -131,6 +145,57 @@ public struct SessionSummary: Identifiable, Hashable, Codable, Sendable {
     /// The harness to label this row with. Falls back to the provider's
     /// default so a summary assembled outside the index still reads right.
     public var effectiveHarness: Harness { harness ?? provider.defaultHarness }
+
+    /// `providerVariant` prefix for a sub-agent's own session: the rest of
+    /// the variant is the parent session's id (`subagent:<parent id>`).
+    /// Used by the providers that list a delegated run as a session of its
+    /// own — OpenCode's child sessions, DeepSeek Harness's delegations,
+    /// Mistral Vibe's unified-store sub-agents — so a host can fold the
+    /// child under its parent (see `SessionIndexStore.summaries(provider:
+    /// providerVariantPrefix:)`) without a second schema axis. Codex's
+    /// guardian rollouts keep their own `auto-review:` prefix.
+    public static let subagentVariantPrefix = "subagent:"
+
+    /// `subagent:<id>` for a child of `parentSessionID`.
+    public static func subagentVariant(parentSessionID: String) -> String {
+        subagentVariantPrefix + parentSessionID
+    }
+
+    /// The parent session's id for a row whose `providerVariant` is
+    /// `subagent:<id>`; `nil` for every other row.
+    public var parentSessionID: String? {
+        guard let providerVariant, providerVariant.hasPrefix(Self.subagentVariantPrefix) else { return nil }
+        return SessionParsing.string(String(providerVariant.dropFirst(Self.subagentVariantPrefix.count)))
+    }
+
+    /// The title an adapter substitutes when the store gave it nothing to
+    /// show — AntiGravity's `Conversation 6529ee47…`, Cursor's
+    /// `Agent ef677032…` — or `nil` for a provider that leaves an untitled
+    /// session's title empty instead.
+    ///
+    /// Public so a host can recognise the placeholder without copying the
+    /// rule: the index stores the text like any other title, and this answers
+    /// for a row read back from it as well as for a fresh summary.
+    public static func placeholderTitle(provider: SessionProvider, sessionID: String) -> String? {
+        switch provider {
+        case .antigravity:
+            return AntigravitySessionAdapter.fallbackTitle(sessionID: sessionID)
+        case .cursor:
+            return CursorSessionAdapter.fallbackTitle(agentID: sessionID)
+        default:
+            return nil
+        }
+    }
+
+    /// `true` when `title` is the adapter's stand-in rather than anything
+    /// the session recorded or said: a host may prefer its own wording, a
+    /// first prompt it already has, or an empty cell.
+    public var hasPlaceholderTitle: Bool {
+        guard let title, let placeholder = Self.placeholderTitle(provider: provider, sessionID: sessionID) else {
+            return false
+        }
+        return title == placeholder
+    }
 
     public init(
         provider: SessionProvider,
@@ -338,6 +403,12 @@ public enum SessionDeleteError: Error, Hashable, Codable, Sendable {
                 return "Mistral Vibe indexes and leases its own sessions; manage them from the vibe CLI."
             case .museAgent:
                 return "Muse sessions are the app's own cloud cache; manage them in Muse."
+            case .deepSeekHarness:
+                return "DeepSeek Harness locks and replays its own sessions; manage them from dsh."
+            case .openCode:
+                return "OpenCode keeps every session in one live database; manage them in OpenCode."
+            case .workBuddy:
+                return "WorkBuddy owns its session store; manage sessions in WorkBuddy."
             case .claude, .codex, .grok, .gemini:
                 return "Deleting sessions is not supported for this provider."
             }

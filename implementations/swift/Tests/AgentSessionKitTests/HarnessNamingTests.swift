@@ -20,7 +20,11 @@ final class HarnessNamingTests: XCTestCase {
                 "Muse Code",
                 "Muse",
                 "Devin",
-                "Mistral Vibe"
+                "Mistral Vibe",
+                "DeepSeek Harness",
+                "OpenCode",
+                "WorkBuddy",
+                "CodeBuddy Code"
             ]
         )
     }
@@ -42,7 +46,8 @@ final class HarnessNamingTests: XCTestCase {
             [
                 "codex", "chatgptWork", "claudeCode", "claudeCowork",
                 "geminiCLI", "antigravity", "grokBuild", "cursor", "grokBot", "museCode",
-                "museAgent", "devin", "mistralVibe"
+                "museAgent", "devin", "mistralVibe", "deepSeekHarness", "openCode",
+                "workBuddy", "codeBuddy"
             ]
         )
     }
@@ -53,11 +58,12 @@ final class HarnessNamingTests: XCTestCase {
         XCTAssertEqual(
             SessionProvider.allCases.map(\.defaultHarness),
             [.claudeCode, .claudeCowork, .codex, .grokBuild, .cursor, .geminiCLI,
-             .antigravity, .grokBot, .museCode, .devin, .mistralVibe, .museAgent]
+             .antigravity, .grokBot, .museCode, .devin, .mistralVibe, .museAgent,
+             .deepSeekHarness, .openCode, .workBuddy]
         )
         XCTAssertEqual(
             Set(Harness.allCases).subtracting(SessionProvider.allCases.map(\.defaultHarness)),
-            [.chatgptWork],
+            [.chatgptWork, .codeBuddy],
             "ChatGPT Work is the one harness a provider alone cannot name; it comes from the "
                 + "rollout's own originator."
         )

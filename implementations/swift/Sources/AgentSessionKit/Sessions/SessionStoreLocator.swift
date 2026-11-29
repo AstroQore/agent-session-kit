@@ -1,0 +1,53 @@
+import Foundation
+
+/// The providers whose sessions are rows in one shared database rather than
+/// files, and how the index treats their locators (`<database>/<session id>`):
+/// containment is checked against the database file, a refresh does not
+/// `stat` the locator for its mtime, and a session missing from discovery is
+/// confirmed missing by asking the database, not the file system.
+enum SessionStoreLocator {
+    /// Providers whose every session is a database row.
+    static func isDatabaseBacked(_ provider: SessionProvider) -> Bool {
+        switch provider {
+        case .devin, .openCode: return true
+        default: return false
+        }
+    }
+
+    /// The database and session id a locator names, or `nil` for an
+    /// ordinary file (WorkBuddy mixes both).
+    static func locate(provider: SessionProvider, url: URL) -> (database: URL, sessionID: String)? {
+        switch provider {
+        case .devin: return DevinSessionAdapter.locate(url)
+        case .openCode: return OpenCodeSessionAdapter.locate(url)
+        case .workBuddy: return WorkBuddySessionAdapter.locate(url)
+        default: return nil
+        }
+    }
+
+    /// The file on disk a source stands for: the database for a row
+    /// locator, the URL itself otherwise, `nil` for a provider whose
+    /// sessions are only ever rows and whose URL does not parse as one.
+    static func physicalFile(provider: SessionProvider, url: URL) -> URL? {
+        if let locator = locate(provider: provider, url: url) { return locator.database }
+        return isDatabaseBacked(provider) ? nil : url
+    }
+
+    static func isRowLocator(provider: SessionProvider, url: URL) -> Bool {
+        locate(provider: provider, url: url) != nil
+    }
+
+    /// Whether the row behind a locator is still one discovery would list.
+    static func sessionIsListed(provider: SessionProvider, handle: OpaquePointer, sessionID: String) throws -> Bool {
+        switch provider {
+        case .devin:
+            return try DevinSessionAdapter.sessionRow(handle, sessionID: sessionID)?.isHidden == false
+        case .openCode:
+            return try OpenCodeSessionAdapter.sessionExists(handle, sessionID: sessionID)
+        case .workBuddy:
+            return try WorkBuddySessionAdapter.sessionIsListed(handle, sessionID: sessionID)
+        default:
+            return true
+        }
+    }
+}
