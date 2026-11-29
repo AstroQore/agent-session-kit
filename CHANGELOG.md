@@ -114,12 +114,34 @@ host caches; hosts with an exhaustive `switch` over `SessionProvider`,
 
 ### Fixed
 
-- Discovery for the stores added in this release refuses a symlink at every
-  directory it enumerates, not only at the entries it finds: a linked
-  `agent-transcripts`, Cursor `projects` root, dsh project or sessions
-  directory, Vibe `unified` / `chunks` / `journal` directory, OpenCode store
-  directory, or WorkBuddy `projects` directory is no longer followed out of
-  the provider's store (`SessionParsing.isRealDirectory`).
+- The stores added in this release never read through a symlink. Every
+  file they open — Vibe's `CURRENT`, `meta.json`, `generations/<N>/*.json`,
+  `chunks/*`, and `journal/*`; Cursor's `<id>/<id>.jsonl` and
+  `.workspace-trusted`; dsh's session file; OpenCode's database; WorkBuddy's
+  database and logs — is checked component by component from the store's
+  root down with `lstat` (**`SessionPathGuard`**), so a link at any level
+  (`generations`, `generations/<N>`, a journal segment, a transcript file),
+  not only the last, is refused. Directory enumeration refuses a linked
+  directory the same way (`SessionParsing.isRealDirectory`).
+- A session keeps one index row when its source moves: a dsh session carried
+  over to a newer format file, a Cursor transcript whose agent id gains a
+  store, a legacy Vibe session that reappears in the unified store. The old
+  file stays on disk, so it used to stay indexed beside the new one; the
+  index now prunes a source its adapter has superseded. Discovery also lists
+  a legacy Vibe session only when the unified store has no directory for its
+  id. The v5 index contract is unchanged.
+- Sessions whose transcript is refused as `unsupportedVersion` (an unknown
+  Vibe store format, a WorkBuddy database row) are indexed with their
+  metadata and no excerpts, instead of being skipped when body indexing is
+  on.
+- Vibe unified sessions read their recovery journal through a bounded line
+  scan (`JSONLLineScanner.scanLines(in:maxBytes:maxLineBytes:while:)`): the
+  history byte budget covers the journal as well as the chunks, a record past
+  4 MiB — or one with no newline — is skipped as it streams past rather than
+  buffered, and the walk stops at the budget keeping what it read. A list row
+  reads at most 1 MiB of history; past that it keeps what the pointer,
+  `meta.json`, and the snapshot say and leaves the last reply and message
+  count empty.
 - A DeepSeek Harness fork gathers nothing while still inside its inherited
   prefix. A metadata walk that stops before `session/end-seed` (a prefix
   past the 20,000-line / 32 MiB budget, or a seed still being written) used

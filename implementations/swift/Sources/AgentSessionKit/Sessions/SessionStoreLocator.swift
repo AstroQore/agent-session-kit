@@ -37,6 +37,27 @@ enum SessionStoreLocator {
         locate(provider: provider, url: url) != nil
     }
 
+    /// Whether a source discovery no longer hands out, but which is still on
+    /// disk, has been replaced by another source for the same session. The
+    /// index prunes such a row the way it prunes a deleted file, so a session
+    /// keeps one row across the switch; nothing in the v5 schema changes.
+    static func isSuperseded(provider: SessionProvider, path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        switch provider {
+        case .deepSeekHarness:
+            guard DeepSeekHarnessSessionAdapter.formatVersion(ofFileName: url.lastPathComponent) != nil,
+                  let current = DeepSeekHarnessSessionAdapter.sessionFile(in: url.deletingLastPathComponent())
+            else { return false }
+            return current.standardizedFileURL.path != url.standardizedFileURL.path
+        case .cursor:
+            return CursorAgentTranscript.isTranscript(url) && CursorAgentTranscript.hasStore(forTranscript: url)
+        case .mistralVibe:
+            return MistralVibeSessionAdapter.legacySessionMovedToUnified(messages: url)
+        default:
+            return false
+        }
+    }
+
     /// Whether the row behind a locator is still one discovery would list.
     static func sessionIsListed(provider: SessionProvider, handle: OpaquePointer, sessionID: String) throws -> Bool {
         switch provider {

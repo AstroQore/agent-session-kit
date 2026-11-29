@@ -112,9 +112,10 @@ public struct DeepSeekHarnessSessionAdapter: SessionProviderAdapter, SessionUsag
         .sorted { $0.path < $1.path }
     }
 
+    /// A regular file reached without a link at any level from
+    /// `~/.dsh/sessions` down (see `SessionPathGuard`).
     static func isRegularFile(_ url: URL) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
-        return values?.isSymbolicLink == false && values?.isRegularFile == true
+        SessionPathGuard.isUnlinked(url, belowAnchor: [".dsh", "sessions"])
     }
 
     /// `session.jsonl` → 0, `session.v4.jsonl.zstd` → 4, anything else → nil.

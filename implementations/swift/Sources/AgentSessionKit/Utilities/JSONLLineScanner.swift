@@ -74,4 +74,79 @@ public enum JSONLLineScanner {
             return false
         }
     }
+
+    /// What a bounded walk did.
+    public struct BoundedScan: Sendable, Equatable {
+        /// The file opened and every byte up to where the walk stopped was
+        /// read without error.
+        public let opened: Bool
+        /// The walk reached the end of the file (not a budget, not the body).
+        public let reachedEnd: Bool
+        /// Bytes taken from the file, decompressed for a compressed log.
+        public let bytesRead: Int64
+        /// Lines longer than `maxLineBytes`, skipped without being buffered.
+        public let oversizedLines: Int
+    }
+
+    /// `scanLines`, bounded twice: at most `maxBytes` are read from the file,
+    /// and a line longer than `maxLineBytes` is skipped as it streams past —
+    /// never accumulated — so one huge or newline-free record costs no more
+    /// memory than a chunk. A budget that runs out ends the walk at the last
+    /// whole line read; what came before it has been delivered.
+    @discardableResult
+    public static func scanLines(
+        in file: URL,
+        maxBytes: Int64,
+        maxLineBytes: Int,
+        while body: (Data) -> Bool
+    ) -> BoundedScan {
+        guard let handle = SessionLogByteReader(url: file) else {
+            return BoundedScan(opened: false, reachedEnd: false, bytesRead: 0, oversizedLines: 0)
+        }
+        defer { handle.close() }
+        var buffer: [UInt8] = []
+        var lineStart = 0
+        var skipping = false
+        var oversized = 0
+        var total: Int64 = 0
+        do {
+            while total < maxBytes,
+                  let chunk = try handle.read(upToCount: Int(min(Int64(chunkSize), maxBytes - total))),
+                  !chunk.isEmpty {
+                total += Int64(chunk.count)
+                buffer.append(contentsOf: chunk)
+                var i = lineStart
+                while i < buffer.count {
+                    if buffer[i] == 0x0A {
+                        if skipping {
+                            skipping = false
+                        } else if i > lineStart, !body(Data(buffer[lineStart..<i])) {
+                            return BoundedScan(opened: true, reachedEnd: false, bytesRead: total, oversizedLines: oversized)
+                        }
+                        lineStart = i + 1
+                    }
+                    i += 1
+                }
+                if !skipping, buffer.count - lineStart > maxLineBytes {
+                    skipping = true
+                    oversized += 1
+                }
+                if skipping {
+                    buffer.removeAll(keepingCapacity: true)
+                    lineStart = 0
+                } else if lineStart > chunkSize {
+                    buffer.removeFirst(lineStart)
+                    lineStart = 0
+                }
+            }
+            let probe = total < maxBytes ? nil : try handle.read(upToCount: 1)
+            let atEnd = total < maxBytes || (probe?.isEmpty ?? true)
+            if atEnd, !skipping, lineStart < buffer.count {
+                _ = body(Data(buffer[lineStart..<buffer.count]))
+            }
+            return BoundedScan(opened: true, reachedEnd: atEnd, bytesRead: total, oversizedLines: oversized)
+        } catch {
+            return BoundedScan(opened: false, reachedEnd: false, bytesRead: total, oversizedLines: oversized)
+        }
+    }
 }

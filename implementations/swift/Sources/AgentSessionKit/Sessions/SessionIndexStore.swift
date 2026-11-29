@@ -637,7 +637,12 @@ public actor SessionIndexStore {
                     databaseRows[DatabaseKey(provider: provider, database: locator.database), default: []]
                         .append((file, locator.sessionID))
                 }
-            } else if missingFile(at: file.path) {
+            } else if missingFile(at: file.path)
+                        || file.provider.map({ SessionStoreLocator.isSuperseded(provider: $0, path: file.path) }) == true {
+                // Gone, or still on disk but no longer the session's source:
+                // dsh moved to a newer format file, a Cursor transcript
+                // gained a store, a legacy Vibe session moved to the unified
+                // store. Either way discovery will not hand it out again.
                 confirmed.append(file)
             }
         }

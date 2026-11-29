@@ -92,9 +92,10 @@ public enum CursorAgentTranscript {
         .sorted { $0.path < $1.path }
     }
 
+    /// A regular file reached without a link at any level from
+    /// `~/.cursor/projects` down (see `SessionPathGuard`).
     static func isRegularFile(_ url: URL) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
-        return values?.isSymbolicLink == false && values?.isRegularFile == true
+        SessionPathGuard.isUnlinked(url, belowAnchor: [".cursor", "projects"])
     }
 
     /// `…/agent-transcripts/<id>/<id>.jsonl`, and nothing else — not a
@@ -108,6 +109,18 @@ public enum CursorAgentTranscript {
 
     static func agentID(of url: URL) -> String {
         url.deletingLastPathComponent().lastPathComponent
+    }
+
+    /// Whether `~/.cursor/chats/<hash>/<agent id>/store.db` exists for the
+    /// transcript's agent id — the store discovery lists in its place.
+    static func hasStore(forTranscript url: URL) -> Bool {
+        let home = SessionPathGuard.ancestor(of: url, levels: 6)
+        let chats = home.appendingPathComponent(CursorSessionAdapter.chatsDirectory, isDirectory: true)
+        let id = agentID(of: url)
+        let hashes = (try? FileManager.default.contentsOfDirectory(atPath: chats.path)) ?? []
+        return hashes.contains { hash in
+            SessionPathGuard.resolve(chats, [hash, id, CursorSessionAdapter.storeFileName]) != nil
+        }
     }
 
     /// The `~/.cursor/projects/<slug>` directory a transcript belongs to.

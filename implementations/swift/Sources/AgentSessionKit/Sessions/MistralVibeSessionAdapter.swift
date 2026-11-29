@@ -72,6 +72,35 @@ public struct MistralVibeSessionAdapter: SessionProviderAdapter, SessionUsageRep
     }
 
     private func legacySessionFiles(root: URL) -> [URL] {
+        let unifiedIDs = Set(MistralVibeUnifiedStore.discover(root: root).map {
+            $0.deletingLastPathComponent().lastPathComponent.lowercased()
+        })
+        return rawLegacySessionFiles(root: root).filter { messages in
+            // A session Vibe carried over to the unified store is listed
+            // from there, once.
+            guard !unifiedIDs.isEmpty else { return true }
+            let suffix = String(messages.deletingLastPathComponent().lastPathComponent.suffix(8)).lowercased()
+            guard unifiedIDs.contains(where: { $0.hasPrefix(suffix) }),
+                  let id = (try? Self.metadata(forMessages: messages)).flatMap({ SessionParsing.string($0["session_id"]) })
+            else { return true }
+            return !unifiedIDs.contains(id.lowercased())
+        }
+    }
+
+    /// Whether a legacy session's id now has a unified-store directory.
+    static func legacySessionMovedToUnified(messages: URL) -> Bool {
+        guard messages.lastPathComponent == messagesFileName,
+              let id = (try? metadata(forMessages: messages)).flatMap({ SessionParsing.string($0["session_id"]) }),
+              MistralVibeUnifiedStore.isUsableSessionID(id)
+        else { return false }
+        let root = messages.deletingLastPathComponent().deletingLastPathComponent()
+        let current = root.appendingPathComponent(MistralVibeUnifiedStore.directoryName, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent(MistralVibeUnifiedStore.currentFileName)
+        return MistralVibeUnifiedStore.isSafe(current)
+    }
+
+    private func rawLegacySessionFiles(root: URL) -> [URL] {
         [root].flatMap { root -> [URL] in
             guard let children = try? FileManager.default.contentsOfDirectory(
                 at: root,

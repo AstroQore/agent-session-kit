@@ -125,6 +125,25 @@ final class CursorAgentTranscriptTests: XCTestCase {
         XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
     }
 
+    func testALinkedTranscriptFileIsNotRead() throws {
+        let url = try writeTranscript(lines: conversation)
+        let outside = home.appendingPathComponent("outside.jsonl")
+        try FileManager.default.moveItem(at: url, to: outside)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+        XCTAssertThrowsError(try adapter.extractMetadata(fileURL: url))
+        XCTAssertThrowsError(try adapter.parseTranscript(fileURL: url))
+    }
+
+    func testALinkedWorkspaceMarkerIsIgnored() throws {
+        let url = try writeTranscript(lines: conversation, marker: workspace)
+        let marker = CursorAgentTranscript.projectDirectory(of: url).appendingPathComponent(".workspace-trusted")
+        let outside = home.appendingPathComponent("outside-marker")
+        try FileManager.default.moveItem(at: marker, to: outside)
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: outside)
+        XCTAssertNil(try adapter.extractMetadata(fileURL: url).projectDir)
+    }
+
     func testAStoreWithTheSameAgentIDWinsOverItsTranscript() throws {
         try writeTranscript(lines: conversation)
         let other = "aaaa0000-1111-4222-8333-444455556666"

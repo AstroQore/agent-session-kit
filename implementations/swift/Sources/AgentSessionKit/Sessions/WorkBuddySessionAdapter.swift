@@ -96,8 +96,13 @@ public struct WorkBuddySessionAdapter: SessionProviderAdapter, SessionUsageRepor
         SessionParsing.isRealDirectory(url)
     }
 
+    /// A regular file reached without a link at any level from its app
+    /// folder (`~/.workbuddy`, `~/.workbuddy-ai`, `~/.codebuddy`) down (see
+    /// `SessionPathGuard`).
     static func isRegularFile(_ url: URL) -> Bool {
-        DevinSessionAdapter.isRegularFile(url)
+        let components = url.standardizedFileURL.pathComponents
+        guard let folder = folders.last(where: { components.contains($0.directory) }) else { return false }
+        return SessionPathGuard.isUnlinked(url, belowAnchor: [folder.directory])
     }
 
     // MARK: - Discovery

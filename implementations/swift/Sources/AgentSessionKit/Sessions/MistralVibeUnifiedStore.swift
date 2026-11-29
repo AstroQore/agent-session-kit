@@ -67,6 +67,13 @@ enum MistralVibeUnifiedStore {
     static let maxChunkBytes: Int64 = 32 * 1024 * 1024
     /// History bytes read for one transcript, across every chunk.
     static let maxHistoryBytes: Int64 = 64 * 1024 * 1024
+    /// One journal record; a bigger one is skipped, not buffered.
+    static let maxJournalLineBytes = 4 * 1024 * 1024
+    /// History bytes a *list row* may read (chunks plus journal). Past it the
+    /// row keeps what the pointer, `meta.json`, and the snapshot say and
+    /// leaves the reply and message count empty; the transcript reads up to
+    /// `maxHistoryBytes`.
+    static let metadataHistoryBytes: Int64 = 1 << 20
     /// Journal records examined for the in-flight turn.
     static let maxJournalRecords = 50_000
     /// Journal files folded into a change fingerprint.
@@ -89,7 +96,7 @@ enum MistralVibeUnifiedStore {
         return children.compactMap { directory -> URL? in
             guard isDirectory(directory), isUsableSessionID(directory.lastPathComponent) else { return nil }
             let current = directory.appendingPathComponent(currentFileName)
-            return MistralVibeSessionAdapter.isRegularFile(current) ? current : nil
+            return isSafe(current) ? current : nil
         }
         .sorted { $0.path < $1.path }
         .prefix(maxSessions)
@@ -99,6 +106,18 @@ enum MistralVibeUnifiedStore {
     static func isDirectory(_ url: URL) -> Bool {
         SessionParsing.isRealDirectory(url)
     }
+
+    /// Whether `url` — anything under `<root>/unified/` — can be read without
+    /// following a link at any level from the provider's root down: every
+    /// component below `<root>` is `lstat`-ed on its own (see
+    /// `SessionPathGuard`). Session ids are hex, generations decimal, and
+    /// chunk names hex, so the last `unified` component is the store's.
+    static func isSafe(_ url: URL, leaf: SessionPathGuard.Leaf = .file) -> Bool {
+        SessionPathGuard.isUnlinked(url, belowAnchor: storeAnchor, leaf: leaf)
+    }
+
+    /// `~/.vibe/logs/session/unified`, relative to the home.
+    static let storeAnchor = [".vibe", "logs", "session", directoryName]
 
     /// `…/unified/<id>/CURRENT`.
     static func isCurrentFile(_ url: URL) -> Bool {
@@ -135,15 +154,15 @@ enum MistralVibeUnifiedStore {
     static func changeFingerprint(current: URL) -> SessionChangeFingerprint? {
         guard var fingerprint = SessionChangeFingerprint.file(at: current) else { return nil }
         let directory = current.deletingLastPathComponent()
-        fingerprint = fingerprint.folding(
-            SessionChangeFingerprint.file(at: directory.appendingPathComponent(metadataFileName))
-        )
+        let meta = directory.appendingPathComponent(metadataFileName)
+        if isSafe(meta) { fingerprint = fingerprint.folding(SessionChangeFingerprint.file(at: meta)) }
         let journal = directory.appendingPathComponent("journal", isDirectory: true)
+        guard isSafe(journal, leaf: .directory) else { return fingerprint }
         let segments = ((try? FileManager.default.contentsOfDirectory(atPath: journal.path)) ?? [])
             .filter { $0.hasSuffix(".jsonl") }
             .sorted()
             .suffix(maxJournalFiles)
-        for name in segments {
+        for name in segments where isSafe(journal.appendingPathComponent(name)) {
             fingerprint = fingerprint.folding(
                 SessionChangeFingerprint.file(at: journal.appendingPathComponent(name))
             )
@@ -164,7 +183,7 @@ enum MistralVibeUnifiedStore {
     }
 
     static func pointer(_ current: URL) throws -> Pointer {
-        guard MistralVibeSessionAdapter.isRegularFile(current),
+        guard isSafe(current),
               SessionParsing.fileSize(current) <= maxPointerBytes,
               let object = SessionParsing.jsonObject(at: current)
         else { throw SessionParseError.unreadable(currentFileName) }
@@ -178,7 +197,7 @@ enum MistralVibeUnifiedStore {
 
     /// One bounded JSON object at `url`, never through a link.
     static func object(at url: URL, limit: Int64) -> [String: Any]? {
-        guard MistralVibeSessionAdapter.isRegularFile(url), SessionParsing.fileSize(url) <= limit else { return nil }
+        guard isSafe(url), SessionParsing.fileSize(url) <= limit else { return nil }
         return SessionParsing.jsonObject(at: url)
     }
 
@@ -187,7 +206,7 @@ enum MistralVibeUnifiedStore {
         let directory = sessionDirectory
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent(generation, isDirectory: true)
-        return isDirectory(directory) ? directory : nil
+        return isSafe(directory, leaf: .directory) ? directory : nil
     }
 
     // MARK: - Metadata
@@ -232,7 +251,7 @@ enum MistralVibeUnifiedStore {
             )
             runtimeMetadata = runtime?["session_metadata"] as? [String: Any]
             runtimeIdentity = runtime?["identity"] as? [String: Any]
-            history = try? self.history(sessionDirectory: directory, pointer: pointer)
+            history = try? self.history(sessionDirectory: directory, pointer: pointer, budget: metadataHistoryBytes)
         }
 
         let environment = meta?["environment"] as? [String: Any]
@@ -243,7 +262,10 @@ enum MistralVibeUnifiedStore {
             runtimeMetadata?["parent_session_id"]
         )
         let firstPrompt = history?.messages.first { $0.role == .user }?.text
-        let lastReply = history?.messages.last { $0.role == .assistant }?.text
+        // A history cut short by the list-row budget still has its first
+        // prompt; its last reply and its count are not the session's.
+        let complete = history.flatMap { $0.cut ? nil : $0 }
+        let lastReply = complete?.messages.last { $0.role == .assistant }?.text
         let title = SessionParsing.firstString(
             meta?["title"],
             snapshotSession?["title"],
@@ -271,8 +293,8 @@ enum MistralVibeUnifiedStore {
             createdAt: created,
             lastActiveAt: lastActive,
             sourcePath: current.path,
-            sizeBytes: history?.bytes ?? SessionParsing.fileSize(current),
-            messageCount: history.map { $0.messages.count } ?? SessionSummary.unknownMessageCount
+            sizeBytes: complete?.bytes ?? SessionParsing.fileSize(current),
+            messageCount: complete.map { $0.messages.count } ?? SessionSummary.unknownMessageCount
         )
     }
 
@@ -312,7 +334,9 @@ enum MistralVibeUnifiedStore {
 
     /// The projection's history entries, snapshot first, then the journal's
     /// in-flight appends, as transcript messages.
-    static func history(sessionDirectory: URL, pointer: Pointer) throws -> History {
+    static func history(
+        sessionDirectory: URL, pointer: Pointer, budget: Int64 = maxHistoryBytes
+    ) throws -> History {
         guard let generation = pointer.generation,
               let generationDirectory = generationDirectory(sessionDirectory, generation),
               let manifest = object(at: generationDirectory.appendingPathComponent("manifest.json"),
@@ -349,9 +373,9 @@ enum MistralVibeUnifiedStore {
         for case let reference as String in references {
             guard isChunkReference(reference) else { continue }
             let url = chunksDirectory.appendingPathComponent(reference + ".json")
-            guard MistralVibeSessionAdapter.isRegularFile(url) else { continue }
+            guard isSafe(url) else { continue }
             let size = SessionParsing.fileSize(url)
-            guard size <= maxChunkBytes, bytes + size <= maxHistoryBytes else {
+            guard size <= maxChunkBytes, bytes + size <= budget else {
                 cut = true
                 break
             }
@@ -370,10 +394,14 @@ enum MistralVibeUnifiedStore {
             let name = URL(fileURLWithPath: segment).lastPathComponent
             let journal = sessionDirectory.appendingPathComponent("journal", isDirectory: true)
             let url = journal.appendingPathComponent(name)
-            if name.hasSuffix(".jsonl"), isDirectory(journal), MistralVibeSessionAdapter.isRegularFile(url) {
+            if !cut, name.hasSuffix(".jsonl"), isSafe(url) {
                 let after = pointer.snapshotSequence ?? .min
                 var records = 0
-                let completed = JSONLLineScanner.scanLines(in: url) { line in
+                // The same byte budget as the chunks, and a per-record cap:
+                // a huge or newline-free record is skipped as it streams by.
+                let scan = JSONLLineScanner.scanLines(
+                    in: url, maxBytes: max(0, budget - bytes), maxLineBytes: maxJournalLineBytes
+                ) { line in
                     records += 1
                     guard records <= maxJournalRecords else { cut = true; return false }
                     guard let record = SessionParsing.json(line),
@@ -386,8 +414,8 @@ enum MistralVibeUnifiedStore {
                     }
                     return true
                 }
-                if !completed { cut = true }
-                bytes += SessionParsing.fileSize(url)
+                if !scan.opened || !scan.reachedEnd || scan.oversizedLines > 0 { cut = true }
+                bytes += scan.bytesRead
             }
         }
 

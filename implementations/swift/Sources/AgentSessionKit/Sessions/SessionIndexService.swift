@@ -604,8 +604,16 @@ public actor SessionIndexService {
                     if indexBodies {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
                         result.parsed += 1
-                        let document = try source.adapter.parseTranscript(fileURL: source.url, range: nil)
-                        excerpts = Self.excerpts(from: document, provider: summary.provider)
+                        do {
+                            let document = try source.adapter.parseTranscript(fileURL: source.url, range: nil)
+                            excerpts = Self.excerpts(from: document, provider: summary.provider)
+                        } catch SessionParseError.unsupportedVersion {
+                            // A store this build lists but cannot read the
+                            // body of (an unknown Vibe store format, a
+                            // WorkBuddy database row) is still a session: it
+                            // is indexed with its metadata and no excerpts.
+                            excerpts = []
+                        }
                     } else {
                         excerpts = nil
                     }

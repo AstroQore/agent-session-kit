@@ -243,6 +243,83 @@ final class MistralVibeUnifiedStoreTests: XCTestCase {
         XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
     }
 
+    /// `lstat` on a joined path only sees its last component; every one
+    /// from the store root down must be checked on its own.
+    func testLinksAnywhereInsideASessionAreNotFollowed() throws {
+        let fm = FileManager.default
+        func moveAndLink(_ url: URL, _ name: String) throws {
+            let outside = home.appendingPathComponent(name)
+            try fm.moveItem(at: url, to: outside)
+            try fm.createSymbolicLink(at: url, withDestinationURL: outside)
+        }
+        // `generations` itself a link: no snapshot, no runtime state, no history.
+        var current = try writeSession()
+        var directory = current.deletingLastPathComponent()
+        try moveAndLink(directory.appendingPathComponent("generations"), "outside-generations")
+        var summary = try adapter.extractMetadata(fileURL: current)
+        XCTAssertNil(summary.projectDir)
+        XCTAssertEqual(summary.messageCount, SessionSummary.unknownMessageCount)
+        XCTAssertThrowsError(try adapter.parseTranscript(fileURL: current))
+        XCTAssertEqual(try adapter.tokenUsage(fileURL: current), [])
+
+        // `generations/<N>` a link.
+        try fm.removeItem(at: root)
+        current = try writeSession()
+        directory = current.deletingLastPathComponent()
+        try moveAndLink(directory.appendingPathComponent("generations/0000000000000020"), "outside-generation")
+        summary = try adapter.extractMetadata(fileURL: current)
+        XCTAssertNil(summary.projectDir)
+        XCTAssertThrowsError(try adapter.parseTranscript(fileURL: current))
+
+        // A journal segment that is a link is not read.
+        try fm.removeItem(at: root)
+        current = try writeSession(journal: [["sequence": 21, "type": "projection_delta", "payload": ["delta": [
+            ["op": "append_entry", "entry": ["id": "e9", "type": "message", "role": "user",
+                                              "content": [["type": "text", "text": "from the journal"]]]]
+        ]]]])
+        directory = current.deletingLastPathComponent()
+        XCTAssertTrue(try adapter.parseTranscript(fileURL: current).messages.contains { $0.text == "from the journal" })
+        try moveAndLink(directory.appendingPathComponent("journal/0000000000000021.jsonl"), "outside-journal.jsonl")
+        XCTAssertFalse(try adapter.parseTranscript(fileURL: current).messages.contains { $0.text == "from the journal" })
+    }
+
+    func testAListRowReadsOnlyABoundedSliceOfTheHistory() throws {
+        // A journal far past the list-row budget.
+        let big = String(repeating: "x", count: 64 * 1024)
+        let records: [[String: Any]] = (0..<40).map { index in
+            ["sequence": 21 + index, "type": "projection_delta", "payload": ["delta": [
+                ["op": "append_entry", "entry": ["id": "j\(index)", "type": "message", "role": "assistant",
+                                                  "content": [["type": "text", "text": big]]]]
+            ]]]
+        }
+        let current = try writeSession(journal: records)
+        let summary = try adapter.extractMetadata(fileURL: current)
+        XCTAssertEqual(summary.title, "Find the flaky test", "pointer, meta and snapshot still answer")
+        XCTAssertEqual(summary.messageCount, SessionSummary.unknownMessageCount)
+        XCTAssertNil(summary.summary)
+        let pointer = try MistralVibeUnifiedStore.pointer(current)
+        let slice = try MistralVibeUnifiedStore.history(
+            sessionDirectory: current.deletingLastPathComponent(), pointer: pointer,
+            budget: MistralVibeUnifiedStore.metadataHistoryBytes
+        )
+        XCTAssertLessThanOrEqual(slice.bytes, MistralVibeUnifiedStore.metadataHistoryBytes)
+        XCTAssertTrue(slice.cut)
+        // The transcript reads the whole journal.
+        XCTAssertEqual(try adapter.parseTranscript(fileURL: current).messages.count, 43)
+    }
+
+    func testANewlineFreeGiantJournalRecordIsSkippedNotBuffered() throws {
+        let current = try writeSession()
+        let segment = current.deletingLastPathComponent().appendingPathComponent("journal/0000000000000021.jsonl")
+        let handle = try FileHandle(forWritingTo: segment)
+        let block = Data(repeating: UInt8(ascii: "a"), count: 1 << 20)
+        for _ in 0..<(MistralVibeUnifiedStore.maxJournalLineBytes / (1 << 20) + 2) { try handle.write(contentsOf: block) }
+        try handle.close()
+        let document = try adapter.parseTranscript(fileURL: current)
+        XCTAssertEqual(document.messages.count, 3, "the snapshot's history is kept")
+        XCTAssertTrue(document.truncated)
+    }
+
     func testASymlinkedSessionDirectoryIsNotListed() throws {
         let current = try writeSession()
         try FileManager.default.createSymbolicLink(

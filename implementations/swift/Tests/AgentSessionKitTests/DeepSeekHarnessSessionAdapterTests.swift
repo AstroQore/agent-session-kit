@@ -114,6 +114,15 @@ final class DeepSeekHarnessSessionAdapterTests: XCTestCase {
         XCTAssertNil(DeepSeekHarnessSessionAdapter.formatVersion(ofFileName: "session.lock"))
     }
 
+    func testALinkedSessionFileIsNotRead() throws {
+        let url = try write([header()] + conversation())
+        let outside = home.appendingPathComponent("outside.jsonl")
+        try FileManager.default.moveItem(at: url, to: outside)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+        XCTAssertThrowsError(try adapter.extractMetadata(fileURL: url))
+    }
+
     func testLinkedProjectAndRootDirectoriesAreNotFollowed() throws {
         let real = try write([header()] + conversation())
         let outside = home.appendingPathComponent("outside", isDirectory: true)

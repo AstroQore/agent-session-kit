@@ -91,9 +91,10 @@ public struct OpenCodeSessionAdapter: SessionProviderAdapter, SessionUsageReport
         return ids.filter(Self.isUsableSessionID).map { Self.sessionURL(database: database, sessionID: $0) }
     }
 
+    /// The database reached without a link at any level from
+    /// `~/.local/share/opencode` down (see `SessionPathGuard`).
     static func isRegularFile(_ url: URL) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
-        return values?.isSymbolicLink == false && values?.isRegularFile == true
+        SessionPathGuard.isUnlinked(url, belowAnchor: [".local", "share", "opencode"])
     }
 
     static func isUsableSessionID(_ id: String) -> Bool {

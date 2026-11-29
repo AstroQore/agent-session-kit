@@ -189,6 +189,20 @@ final class WorkBuddySessionAdapterTests: XCTestCase {
         XCTAssertEqual(usage.map(\.model), ["model-a", nil, "model-c"])
     }
 
+    func testALinkedLogOrDatabaseIsNotRead() throws {
+        let url = try log()
+        let outside = home.appendingPathComponent("outside.jsonl")
+        try FileManager.default.moveItem(at: url, to: outside)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+        XCTAssertThrowsError(try adapter.parseTranscript(fileURL: url))
+        let db = try database(Self.schema + row("s1"))
+        let movedDB = home.appendingPathComponent("outside.db")
+        try FileManager.default.moveItem(at: db, to: movedDB)
+        try FileManager.default.createSymbolicLink(at: db, withDestinationURL: movedDB)
+        XCTAssertEqual(adapter.discoverSessionFiles(homeDirectory: home.path), [])
+    }
+
     func testALinkedProjectsDirectoryIsNotFollowed() throws {
         let url = try log()
         let projects = url.deletingLastPathComponent().deletingLastPathComponent()

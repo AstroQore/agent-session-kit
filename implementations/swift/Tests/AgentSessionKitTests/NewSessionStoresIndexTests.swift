@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import AgentSessionKit
 
@@ -68,6 +69,139 @@ final class NewSessionStoresIndexTests: XCTestCase {
         await service.refreshIndex()
         page = try await store.summaryPage(providers: [.deepSeekHarness])
         XCTAssertEqual(page.totalCount, 0)
+    }
+
+    func testADshFormatSwitchLeavesOneRowPointingAtTheNewFile() async throws {
+        let (service, store) = try makeService([DeepSeekHarnessSessionAdapter()])
+        let id = "session-22222222-2222-4333-8444-555555555555"
+        let old = try dshSession(id, title: "Before")
+        await service.refreshIndex()
+        var page = try await store.summaryPage(providers: [.deepSeekHarness])
+        XCTAssertEqual(page.summaries.map { SessionTestPaths.canonical(URL(fileURLWithPath: $0.sourcePath)) }, [SessionTestPaths.canonical(old)])
+
+        // dsh carries the session over and leaves the old file behind.
+        let new = old.deletingLastPathComponent().appendingPathComponent("session.v5.jsonl")
+        let text = try String(contentsOf: old, encoding: .utf8).replacingOccurrences(of: "Before", with: "After")
+        try text.write(to: new, atomically: true, encoding: .utf8)
+        await service.refreshIndex()
+        page = try await store.summaryPage(providers: [.deepSeekHarness])
+        XCTAssertEqual(page.totalCount, 1)
+        XCTAssertEqual(page.summaries.first.map { SessionTestPaths.canonical(URL(fileURLWithPath: $0.sourcePath)) }, SessionTestPaths.canonical(new))
+        XCTAssertEqual(page.summaries.first?.title, "After")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path), "the old file is left alone")
+    }
+
+    func testACursorTranscriptGivesWayToAStoreOfTheSameID() async throws {
+        let (service, store) = try makeService([CursorSessionAdapter()])
+        let id = "abcdef02-2222-4333-8444-555555555555"
+        let directory = home.appendingPathComponent(".cursor/projects/Users-example-p/agent-transcripts/\(id)",
+                                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let prompt = line(["role": "user", "message": ["content": [["type": "text", "text": "hello"]]]])
+        try (prompt + "\n").write(to: directory.appendingPathComponent("\(id).jsonl"), atomically: true, encoding: .utf8)
+        await service.refreshIndex()
+        var page = try await store.summaryPage(providers: [.cursor])
+        XCTAssertEqual(page.totalCount, 1)
+
+        let root = CursorStoreFixture.BlobID(seed: 0x51)
+        let storeURL = try CursorStoreFixture.write(
+            home: home, agentID: id,
+            card: ["agentId": id, "name": "From the store", "latestRootBlobId": root.hex],
+            blobs: [CursorStoreFixture.Blob(id: root, message: CursorStoreFixture.userMessage("hello"))]
+        )
+        await service.refreshIndex()
+        page = try await store.summaryPage(providers: [.cursor])
+        XCTAssertEqual(page.totalCount, 1)
+        XCTAssertEqual(page.summaries.first.map { SessionTestPaths.canonical(URL(fileURLWithPath: $0.sourcePath)) }, SessionTestPaths.canonical(storeURL))
+    }
+
+    func testALegacyVibeSessionMovedToTheUnifiedStoreKeepsOneRow() async throws {
+        let (service, store) = try makeService([MistralVibeSessionAdapter()])
+        let id = "5c0ffee1-7a1b-4c2d-8e3f-0123456789ab"
+        let root = home.appendingPathComponent(".vibe/logs/session", isDirectory: true)
+        let legacy = root.appendingPathComponent("session_20260101_000000_5c0ffee1", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try line(["session_id": id, "title": "Legacy"]).write(to: legacy.appendingPathComponent("meta.json"),
+                                                               atomically: true, encoding: .utf8)
+        try (line(["role": "user", "content": "hi"]) + "\n").write(to: legacy.appendingPathComponent("messages.jsonl"),
+                                                                 atomically: true, encoding: .utf8)
+        await service.refreshIndex()
+        var page = try await store.summaryPage(providers: [.mistralVibe])
+        XCTAssertEqual(page.totalCount, 1)
+
+        let unified = root.appendingPathComponent("unified/\(id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: unified, withIntermediateDirectories: true)
+        try line(["store_format": "mistral.vibe.unified-session-store/v1", "session_id": id,
+                  "generation": "0000000000000001"]).write(to: unified.appendingPathComponent("CURRENT"),
+                                                          atomically: true, encoding: .utf8)
+        try line(["session_id": id, "title": "Unified"]).write(to: unified.appendingPathComponent("meta.json"),
+                                                               atomically: true, encoding: .utf8)
+        let generation = unified.appendingPathComponent("generations/0000000000000001", isDirectory: true)
+        try FileManager.default.createDirectory(at: generation, withIntermediateDirectories: true)
+        try line(["generation": "0000000000000001", "projection_state": ["chunks": []],
+                  "recovery_journal_segment": ["path": "journal/0000000000000002.jsonl"]])
+            .write(to: generation.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try line(["snapshot": ["format": "harness.public-session-state/v1",
+                               "history": ["entries": [["id": "e1", "type": "message", "role": "user",
+                                                        "content": [["type": "text", "text": "hi"]]]]]]])
+            .write(to: generation.appendingPathComponent("projection-state.json"), atomically: true, encoding: .utf8)
+        await service.refreshIndex()
+        page = try await store.summaryPage(providers: [.mistralVibe])
+        XCTAssertEqual(page.totalCount, 1)
+        XCTAssertEqual(page.summaries.first?.title, "Unified")
+        XCTAssertTrue(page.summaries.first?.sourcePath.hasSuffix("/CURRENT") == true)
+    }
+
+    func testAWorkBuddyDatabaseRowIsIndexedWithoutABody() async throws {
+        let (service, store) = try makeService([WorkBuddySessionAdapter()])
+        let directory = home.appendingPathComponent(".workbuddy", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var handle: OpaquePointer?
+        sqlite3_open(directory.appendingPathComponent("workbuddy.db").path, &handle)
+        sqlite3_exec(handle, """
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, user_id TEXT NOT NULL, title TEXT,
+                custom_title TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+            INSERT INTO sessions VALUES('s1', '/Users/example/d', 'u', 'Row title', NULL, 1780000000000, 1780000001000);
+            """, nil, nil, nil)
+        sqlite3_close(handle)
+        await service.refreshIndex()
+        let page = try await store.summaryPage(providers: [.workBuddy])
+        XCTAssertEqual(page.summaries.map(\.title), ["Row title"])
+    }
+
+    func testABoundedScanStopsAtItsBudgetAndSkipsGiantLines() throws {
+        let url = home.appendingPathComponent("scan.jsonl")
+        let giant = String(repeating: "g", count: 300_000)
+        try ["{\"a\":1}", giant, "{\"b\":2}", String(repeating: "{\"c\":3}\n", count: 1_000)]
+            .joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        var lines: [String] = []
+        let scan = JSONLLineScanner.scanLines(in: url, maxBytes: 305_000, maxLineBytes: 100_000) { line in
+            lines.append(String(decoding: line, as: UTF8.self))
+            return true
+        }
+        XCTAssertTrue(scan.opened)
+        XCTAssertFalse(scan.reachedEnd)
+        XCTAssertEqual(scan.oversizedLines, 1)
+        XCTAssertLessThanOrEqual(scan.bytesRead, 305_000)
+        XCTAssertEqual(Array(lines.prefix(2)), ["{\"a\":1}", "{\"b\":2}"])
+        XCTAssertFalse(lines.contains { $0.count > 100_000 })
+        let whole = JSONLLineScanner.scanLines(in: url, maxBytes: 10_000_000, maxLineBytes: 100_000) { _ in true }
+        XCTAssertTrue(whole.reachedEnd)
+    }
+
+    func testPathGuardRefusesALinkAtAnyLevel() throws {
+        let base = home.appendingPathComponent("base", isDirectory: true)
+        let real = home.appendingPathComponent("real/inner", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: real.appendingPathComponent("f"))
+        try FileManager.default.createSymbolicLink(at: base.appendingPathComponent("mid"),
+                                                   withDestinationURL: real.deletingLastPathComponent())
+        XCTAssertNil(SessionPathGuard.resolve(base, ["mid", "inner", "f"]))
+        XCTAssertNotNil(SessionPathGuard.resolve(home, ["real", "inner", "f"]))
+        XCTAssertNil(SessionPathGuard.resolve(home, ["real", "..", "real", "inner", "f"]))
+        XCTAssertFalse(SessionPathGuard.isUnlinked(base.appendingPathComponent("mid/inner/f"), below: base))
+        XCTAssertTrue(SessionPathGuard.isUnlinked(real.appendingPathComponent("f"), below: home))
     }
 
     func testCursorTranscriptsIndexAlongsideStores() async throws {
