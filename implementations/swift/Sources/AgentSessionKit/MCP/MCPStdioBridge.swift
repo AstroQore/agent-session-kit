@@ -32,6 +32,24 @@ public struct MCPStdioBridgeConfig: Sendable {
     /// the bridge consumes that frame and turns it into an actionable process
     /// failure instead of an empty successful stdout stream.
     public let connectionLimitMessage: @Sendable () -> String
+    /// The error a request gets when the app closed the connection before
+    /// answering it — the app quit, restarted, or was updated mid-call. The
+    /// bridge cannot know whether the app acted on the request, so it does
+    /// not send it again; the wording should tell the caller to.
+    public let connectionLostMessage: @Sendable () -> String
+    /// How long a request waits for the app to accept a new connection after
+    /// the previous one closed, in seconds. The app closes a connection when
+    /// it quits, restarts, or reclaims an idle client
+    /// (`MCPSocketServer.idleTimeout`); the bridge then stays alive and the
+    /// next request connects again. When the wait runs out the request is
+    /// answered with `notRunningMessage` as a JSON-RPC error, and later
+    /// requests fail at once until a connection succeeds.
+    ///
+    /// `nil` restores the one-connection bridge: the process exits zero as
+    /// soon as the socket closes.
+    public let reconnectTimeout: TimeInterval?
+
+    public static let defaultReconnectTimeout: TimeInterval = 5
 
     /// Primary initializer. `defaultSocketPath` is called each time
     /// ``MCPStdioBridge/socketPath(_:environment:)`` needs it — not cached.
@@ -44,13 +62,19 @@ public struct MCPStdioBridgeConfig: Sendable {
         },
         connectionLimitMessage: @escaping @Sendable () -> String = {
             "The MCP server has no free client slots. Close stale MCP clients and try again."
-        }
+        },
+        connectionLostMessage: @escaping @Sendable () -> String = {
+            "The MCP server closed the connection before answering. Send the request again."
+        },
+        reconnectTimeout: TimeInterval? = MCPStdioBridgeConfig.defaultReconnectTimeout
     ) {
         self.flag = flag
         self.envKey = envKey
         self.defaultSocketPath = defaultSocketPath
         self.notRunningMessage = notRunningMessage
         self.connectionLimitMessage = connectionLimitMessage
+        self.connectionLostMessage = connectionLostMessage
+        self.reconnectTimeout = reconnectTimeout
     }
 
     /// Backward-compatible convenience initializer for a default socket path
@@ -65,14 +89,20 @@ public struct MCPStdioBridgeConfig: Sendable {
         },
         connectionLimitMessage: @escaping @Sendable () -> String = {
             "The MCP server has no free client slots. Close stale MCP clients and try again."
-        }
+        },
+        connectionLostMessage: @escaping @Sendable () -> String = {
+            "The MCP server closed the connection before answering. Send the request again."
+        },
+        reconnectTimeout: TimeInterval? = MCPStdioBridgeConfig.defaultReconnectTimeout
     ) {
         self.init(
             flag: flag,
             envKey: envKey,
             defaultSocketPath: { defaultSocketPath },
             notRunningMessage: notRunningMessage,
-            connectionLimitMessage: connectionLimitMessage
+            connectionLimitMessage: connectionLimitMessage,
+            connectionLostMessage: connectionLostMessage,
+            reconnectTimeout: reconnectTimeout
         )
     }
 }
@@ -82,9 +112,18 @@ public struct MCPStdioBridgeConfig: Sendable {
 ///
 /// MCP clients spawn a command and speak newline-delimited JSON-RPC over its
 /// stdin/stdout. `MCPSocketServer` speaks the same framing over a Unix
-/// socket, so this is a byte pump rather than a protocol bridge — no parsing,
-/// no reframing, and therefore nothing that can corrupt a message it did not
-/// understand.
+/// socket, so every line is forwarded byte for byte, in both directions —
+/// no reframing, and therefore nothing that can corrupt a message the bridge
+/// did not understand.
+///
+/// The process lives as long as the client keeps stdin open, not as long as
+/// one socket does. When the app closes the connection (it quit, restarted,
+/// or reclaimed an idle client) the next request connects again, replays the
+/// client's `initialize` handshake, and carries on; a request the app can no
+/// longer answer gets a JSON-RPC error instead of silence. An MCP client does
+/// not respawn a stdio server that exits mid-session, so exiting there would
+/// fail every later tool call. See `MCPStdioBridgeSession` for the rules and
+/// ``MCPStdioBridgeConfig/reconnectTimeout`` to turn this off.
 ///
 /// One command configures every client:
 ///
@@ -132,10 +171,13 @@ public struct MCPStdioBridge: Sendable {
 
     /// Connect, pump both directions, return an exit code.
     ///
-    /// Returns when either side closes: stdin closing is the client shutting
-    /// the server down, and the socket closing is the app quitting. Both are
-    /// ordinary ends of a session, so both exit zero. Failure to connect and
-    /// an explicit capacity rejection are non-zero and write to stderr.
+    /// Returns zero when the client closes stdin (or stops reading stdout):
+    /// that is the client shutting its server down. The socket closing does
+    /// not end the run unless `reconnectTimeout` is `nil`; see the type's
+    /// discussion. Failing to connect at the start, and the listener refusing
+    /// that first connection for lack of a client slot, are non-zero and
+    /// write to stderr, so a client that cannot be served at all sees a failed
+    /// server rather than one whose every call errors.
     public static func run(
         _ config: MCPStdioBridgeConfig,
         socketPath path: String,
@@ -143,36 +185,9 @@ public struct MCPStdioBridge: Sendable {
         output: Int32 = STDOUT_FILENO,
         standardError: FileHandle = .standardError
     ) -> Int32 {
-        guard let socketFD = connect(to: path) else {
-            standardError.write(Data((config.notRunningMessage(path) + "\n").utf8))
-            return ExitCode.notRunning
-        }
-
-        // stdin runs on its own thread with blocking reads. A DispatchSource
-        // would work too, but stdin here is a pipe owned by the MCP client and
-        // a plain blocking read is both simpler and impossible to get subtly
-        // wrong around partial reads.
-        let upstreamFinished = DispatchSemaphore(value: 0)
-        let thread = Thread {
-            pump(from: input, to: socketFD)
-            // Half-close so the app sees EOF and releases the connection while
-            // still being able to flush whatever it was mid-reply on.
-            shutdown(socketFD, SHUT_WR)
-            upstreamFinished.signal()
-        }
-        thread.name = "com.astroqore.AgentSessionKit.mcp.stdio"
-        thread.start()
-
-        let downstream = pumpSocketToOutput(from: socketFD, to: output)
-        // The socket closed. Do not wait on the stdin thread: it is parked in
-        // a blocking read the client may never end, and the process exiting is
-        // what the client is waiting for.
-        close(socketFD)
-        if downstream == .connectionLimit {
-            standardError.write(Data((config.connectionLimitMessage() + "\n").utf8))
-            return ExitCode.connectionLimit
-        }
-        return ExitCode.ok
+        MCPStdioBridgeSession(
+            config: config, path: path, input: input, output: output, standardError: standardError
+        ).run()
     }
 
     /// Resolve the socket from the environment and run — the shape a host's
@@ -245,7 +260,7 @@ public struct MCPStdioBridge: Sendable {
 
     // MARK: - Plumbing
 
-    private static func connect(to path: String) -> Int32? {
+    static func connect(to path: String) -> Int32? {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(path.utf8)
@@ -270,82 +285,5 @@ public struct MCPStdioBridge: Sendable {
             return nil
         }
         return fd
-    }
-
-    /// Copy bytes until the source ends. Byte-for-byte: the newline framing
-    /// travels inside the stream, so nothing here needs to know where a
-    /// message starts.
-    private static func pump(from source: Int32, to destination: Int32) {
-        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            let count = chunk.withUnsafeMutableBytes { read(source, $0.baseAddress, $0.count) }
-            if count > 0 {
-                guard writeAll(chunk, count: count, to: destination) else { return }
-                continue
-            }
-            if count == 0 { return }
-            if errno == EINTR { continue }
-            return
-        }
-    }
-
-    private enum DownstreamResult {
-        case ended
-        case connectionLimit
-    }
-
-    /// The listener's capacity rejection is the one transport event a stdio
-    /// client cannot otherwise distinguish from an orderly app shutdown: both
-    /// are an immediate socket EOF. Buffer only the first few bytes while they
-    /// still match the private rejection frame; every ordinary MCP response is
-    /// forwarded byte-for-byte as soon as its prefix differs.
-    private static func pumpSocketToOutput(from source: Int32, to destination: Int32) -> DownstreamResult {
-        let rejection = MCPSocketServer.connectionLimitFrame
-        var undecided = Data()
-        var isCheckingRejection = true
-        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            let count = chunk.withUnsafeMutableBytes { read(source, $0.baseAddress, $0.count) }
-            if count > 0 {
-                if isCheckingRejection {
-                    undecided.append(contentsOf: chunk[0..<count])
-                    if rejection.starts(with: undecided) {
-                        if undecided.count == rejection.count { return .connectionLimit }
-                        continue
-                    }
-                    guard writeAll([UInt8](undecided), count: undecided.count, to: destination) else {
-                        return .ended
-                    }
-                    undecided.removeAll(keepingCapacity: false)
-                    isCheckingRejection = false
-                    continue
-                }
-                guard writeAll(chunk, count: count, to: destination) else { return .ended }
-                continue
-            }
-            if !undecided.isEmpty {
-                _ = writeAll([UInt8](undecided), count: undecided.count, to: destination)
-            }
-            if count == 0 { return .ended }
-            if errno == EINTR { continue }
-            return .ended
-        }
-    }
-
-    private static func writeAll(_ bytes: [UInt8], count: Int, to destination: Int32) -> Bool {
-        var offset = 0
-        while offset < count {
-            let written = bytes.withUnsafeBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.write(destination, base + offset, count - offset)
-            }
-            if written > 0 {
-                offset += written
-                continue
-            }
-            if errno == EINTR { continue }
-            return false
-        }
-        return true
     }
 }

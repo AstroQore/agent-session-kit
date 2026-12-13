@@ -4,8 +4,8 @@ import Foundation
 ///
 /// MCP's stdio transport is newline-delimited JSON-RPC: one complete JSON
 /// object per line, UTF-8, no embedded newlines. Vibe Bar speaks the same
-/// framing over a Unix domain socket, so the bridge in `MCPStdioBridge` is a
-/// byte pump rather than a re-framer.
+/// framing over a Unix domain socket, so the bridge in `MCPStdioBridge`
+/// forwards each line as it is rather than re-framing it.
 ///
 /// There is deliberately no SwiftPM dependency behind this. The surface is
 /// four message shapes and a JSON value type; a package would be more code to

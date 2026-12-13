@@ -70,7 +70,7 @@ own mapping as an extension in its own module.
 │   │       ├── MCPDescriptors.swift    # MCPTool, MCPResource, MCPToolFailure
 │   │       ├── MCPArguments.swift      # Typed tools/call argument decoding
 │   │       ├── MCPSocketServer.swift   # AF_UNIX listener, 0600
-│   │       └── MCPStdioBridge.swift    # Byte pump for spawn-a-command clients
+│   │       └── MCPStdioBridge.swift    # stdio ↔ socket for spawn-a-command clients; MCPStdioBridgeSession reconnects
     │   └── AgentSessionLive/           # Swift 6 language mode. Placeholder.
     └── Tests/
         ├── AgentSessionKitTests/

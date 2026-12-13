@@ -243,17 +243,18 @@ a socket someone is *answering* on is not — the server reports
 the other copy.
 
 The default client cap is 64; pass `maximumConnections:` to tune it. Hosts
-whose stdio clients reconnect after EOF may also opt into idle reclamation
-with `idleTimeout:`; it is disabled by default because the library cannot
-assume every client respawns a deliberately closed child. `clientConnections` and
+whose clients reconnect after EOF may also opt into idle reclamation with
+`idleTimeout:`; it is disabled by default because the library cannot assume
+every client does. `MCPStdioBridge` does: it reconnects on its next request.
+`clientConnections` and
 `onConnectionsChange` expose only a connection id, peer pid, connected time,
 and last activity. A host can call `disconnectClient(id:)` to close one socket
 safely. A client beyond the configured cap receives a framed JSON-RPC
 capacity error instead of a silent close.
 
-`MCPStdioBridge` runs the same binary as a plain stdio MCP server that pumps
-bytes to that socket, which is how MCP clients that spawn a command reach a
-running GUI app:
+`MCPStdioBridge` runs the same binary as a plain stdio MCP server that
+forwards each line to that socket, which is how MCP clients that spawn a
+command reach a running GUI app:
 
 ```swift
 let bridge = MCPStdioBridge(
@@ -272,10 +273,32 @@ if bridge.isRequested() { exit(bridge.run()) }
 The static functions this wraps (`MCPStdioBridge.isRequested`,
 `.socketPath`, `.run`, each taking `config` explicitly) are still there
 unchanged, for callers that would rather not hold an instance.
-If the listener is full, the bridge writes the configured
+If the listener is full when the bridge starts, it writes the configured
 `connectionLimitMessage` to stderr and exits with
 `MCPStdioBridge.ExitCode.connectionLimit` (2); it does not report a successful
 empty session.
+
+The bridge lives as long as the client keeps stdin open, not as long as one
+socket does. An MCP client does not respawn a stdio server that exits in the
+middle of a session, so when the app closes the connection — it quit,
+restarted, was updated, or reclaimed an idle client — the bridge stays, holds
+no connection slot, and connects again on the next request:
+
+- The client's `initialize` request and `notifications/initialized` are
+  replayed first on every new connection, and that `initialize` response is
+  not forwarded a second time.
+- A request waits up to `reconnectTimeout` (5 s by default) for the app to
+  accept the connection. After that it is answered with `notRunningMessage`
+  as JSON-RPC error `-32097`, and later requests fail at once until a
+  connection succeeds.
+- A request the app had taken but not answered when the connection closed is
+  answered with `connectionLostMessage` as error `-32096`. It is not sent
+  again: the app may have acted on it.
+- A full listener on reconnect answers the request with error `-32098` and
+  `connectionLimitMessage`; the bridge keeps running.
+
+Pass `reconnectTimeout: nil` for a bridge that exits zero as soon as the
+socket closes.
 
 `MCPJSON`, `MCPRequest`, `MCPResponse`, `MCPTool`, `MCPResource`, and
 `MCPArguments` are here too, so a host writes its tool catalog and its
