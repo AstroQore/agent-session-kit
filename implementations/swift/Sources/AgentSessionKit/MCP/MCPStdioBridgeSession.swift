@@ -213,6 +213,10 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
         let isInitialized = envelope?.method == "notifications/initialized"
         if isInitialize { initializeRequest = nil }
         if isInitialize || isInitialized { initializedNotification = nil }
+        // The notification is kept even when no connection took it: nothing
+        // answers a notification, so the client will not send it again, and
+        // the next connection still has to hear it after `initialize`.
+        defer { if isInitialized { initializedNotification = line } }
         // Only a request is answered for; a notification or a response to a
         // request of the app's own is sent when a connection takes it.
         let request: (key: Data, id: MCPJSON)? = {
@@ -234,11 +238,11 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
             }
             if link.write(framed) {
                 if isInitialize, let id { initializeRequest = (line, id) }
-                if isInitialized { initializedNotification = line }
                 // The line left whole, but the connection ended around the
-                // same moment: the app may or may not have acted on it.
+                // same moment: the app may or may not have acted on it —
+                // unless the listener had refused the connection outright.
                 if let request, markSent(request.key, generation: link.generation) {
-                    answer(request.id, failure: .connectionLost)
+                    answer(request.id, failure: wasRejected(link) ? .connectionLimit : .connectionLost)
                 }
                 return
             }
@@ -337,6 +341,12 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
         lastFailure = link.wasRejected ? .connectionLimit : .connectionLost
         stateLock.unlock()
         if self.link === link { self.link = nil }
+    }
+
+    private func wasRejected(_ link: Link) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return link.wasRejected
     }
 
     private func hasEnded(_ link: Link) -> Bool {

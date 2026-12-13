@@ -397,6 +397,34 @@ final class MCPStdioBridgeTests: XCTestCase {
         wait(for: [bridge.finished], timeout: 10)
     }
 
+    func testAnInitializedNotificationSentWhileTheAppIsAwayIsStillReplayed() throws {
+        let first = MCPSocketServer(handler: EchoBridgeHandler(), socketPath: socketPath)
+        try first.start()
+        socketServer = first
+        let bridge = startBridge(config())
+        try write(MCPSocketTestClient.line(id: 1, method: "initialize"), to: bridge.input)
+        XCTAssertEqual(try bridge.reader.next()["id"]?.intValue, 1)
+
+        // The app goes away between the two halves of the handshake. Nothing
+        // answers a notification, so the client never sends it again.
+        first.stop()
+        try write(MCPSocketTestClient.line(id: nil, method: "notifications/initialized"), to: bridge.input)
+        try write(MCPSocketTestClient.line(id: 2, method: "tools/list"), to: bridge.input)
+        XCTAssertNotNil(try bridge.reader.next()["error"])
+
+        let recorder = RecordingBridgeHandler()
+        let second = MCPSocketServer(handler: recorder, socketPath: socketPath)
+        try second.start()
+        socketServer = second
+        try write(MCPSocketTestClient.line(id: 3, method: "tools/list"), to: bridge.input)
+        XCTAssertEqual(try bridge.reader.next()["id"]?.intValue, 3)
+        try waitUntil("the app saw the whole handshake") { recorder.methods.count >= 3 }
+        XCTAssertEqual(recorder.methods.sorted(), ["initialize", "notifications/initialized", "tools/list"])
+
+        try bridge.input.fileHandleForWriting.close()
+        wait(for: [bridge.finished], timeout: 10)
+    }
+
     func testAReplySentJustBeforeTheAppClosesIsDeliveredAndNotAnsweredTwice() throws {
         let listener = try RawListener(path: socketPath)
         defer { listener.close() }
