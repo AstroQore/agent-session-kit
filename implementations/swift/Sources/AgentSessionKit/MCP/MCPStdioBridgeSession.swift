@@ -39,6 +39,9 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
     /// How long a replayed `initialize` may go unanswered before the line that
     /// caused the reconnect is sent anyway.
     static let handshakeTimeout: TimeInterval = 5
+    /// How long a closed connection's reader gets to forward the replies
+    /// still in the socket before it is cut short.
+    static let drainTimeout: TimeInterval = 1
 
     private enum Failure {
         case notRunning
@@ -107,8 +110,15 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
     private let stateLock = NSLock()
     /// The connection whose requests may still be answered.
     private var liveGeneration: Int?
-    /// Requests sent on the live connection and not yet answered, by id.
-    private var pending: [Data: MCPJSON] = [:]
+    /// Requests on the live connection that are not yet answered, by id.
+    /// `isSent` turns true once every byte of the line has left: until then
+    /// the app cannot have seen the request, and it is the input thread's to
+    /// send again.
+    private var pending: [Data: (id: MCPJSON, isSent: Bool)] = [:]
+    /// Requests whose connection ended while their line was being written.
+    /// The reader leaves them to the input thread, which knows whether the
+    /// write went through.
+    private var endedWhileWriting: Set<Data> = []
     private var exitCode: Int32?
     private let finished = DispatchSemaphore(value: 0)
     private let outputLock = NSLock()
@@ -196,11 +206,13 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
         let envelope = try? JSONDecoder().decode(Envelope.self, from: line)
         let id = envelope?.id.flatMap { $0.isNull ? nil : $0 }
         let key = id.flatMap { try? $0.serialized() }
-        if envelope?.method == "initialize", let id {
-            initializeRequest = (line, id)
-        } else if envelope?.method == "notifications/initialized" {
-            initializedNotification = line
-        }
+        // A handshake line is remembered once a connection has taken it, and
+        // forgotten before it is sent: if this very line is what reconnects,
+        // replaying it first would deliver it twice.
+        let isInitialize = envelope?.method == "initialize" && id != nil
+        let isInitialized = envelope?.method == "notifications/initialized"
+        if isInitialize { initializeRequest = nil }
+        if isInitialize || isInitialized { initializedNotification = nil }
         // Only a request is answered for; a notification or a response to a
         // request of the app's own is sent when a connection takes it.
         let request: (key: Data, id: MCPJSON)? = {
@@ -220,20 +232,23 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
                 retire(link)
                 continue
             }
-            if link.write(framed) { return }
+            if link.write(framed) {
+                if isInitialize, let id { initializeRequest = (line, id) }
+                if isInitialized { initializedNotification = line }
+                // The line left whole, but the connection ended around the
+                // same moment: the app may or may not have acted on it.
+                if let request, markSent(request.key, generation: link.generation) {
+                    answer(request.id, failure: .connectionLost)
+                }
+                return
+            }
 
             // Not every byte left, so the app never saw this line: it is safe
-            // to try once more on a new connection.
-            let orphans = endLive(generation: link.generation)
+            // to try once more on a new connection. The other requests on this
+            // connection stay the reader's: it drains whatever the app managed
+            // to reply before answering for the rest.
+            if let request { unregister(request.key, generation: link.generation) }
             retire(link)
-            guard var orphans else {
-                // The reader ended this connection first and has answered
-                // every request registered on it, this one included.
-                if request != nil { return }
-                continue
-            }
-            if let request { orphans[request.key] = nil }
-            for orphan in orphans.values { answer(orphan, failure: .connectionLost) }
         }
         if let request { answer(request.id, failure: lastFailure) }
     }
@@ -249,15 +264,17 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
 
         // After one full wait the app is taken to be away: later lines try
         // once and fail at once, until a connection succeeds again.
+        // Each attempt is bounded too: a listener with a full backlog must
+        // not park the line past its deadline.
         let deadline = Date().addingTimeInterval(lastReconnectFailed ? 0 : max(0, timeout))
         var delay: TimeInterval = 0.05
-        var descriptor = MCPStdioBridge.connect(to: path)
+        var descriptor = MCPStdioBridge.connect(to: path, timeout: Self.attemptTimeout(until: deadline))
         while descriptor == nil {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             Thread.sleep(forTimeInterval: min(delay, remaining))
             delay = min(delay * 2, 0.5)
-            descriptor = MCPStdioBridge.connect(to: path)
+            descriptor = MCPStdioBridge.connect(to: path, timeout: Self.attemptTimeout(until: deadline))
         }
         guard let descriptor else {
             lastReconnectFailed = true
@@ -287,6 +304,13 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
         return link
     }
 
+    /// What one connect attempt may take: what is left of the deadline, and
+    /// never less than a moment, so a line that fails at once still gets one
+    /// real attempt at a listener that is up.
+    private static func attemptTimeout(until deadline: Date) -> TimeInterval {
+        max(0.25, deadline.timeIntervalSinceNow)
+    }
+
     private func startLink(fd: Int32, isFirst: Bool) -> Link {
         generation += 1
         let link = Link(fd: fd, generation: generation, isFirst: isFirst)
@@ -299,12 +323,16 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
         return link
     }
 
-    /// Stop using `link`: wake its reader if it is still parked, and wait for
-    /// it, so every request sent on it has been answered before the next
-    /// connection starts.
+    /// Stop using `link` and wait for its reader, so every request sent on it
+    /// has been answered before the next connection starts. A connection is
+    /// retired because the app closed it, so the reader reaches EOF on its
+    /// own once it has forwarded the replies still in the socket; only a
+    /// reader that does not is woken, which discards what it had not read.
     private func retire(_ link: Link) {
-        link.shutdown(SHUT_RDWR)
-        link.readerDone.wait()
+        if link.readerDone.wait(timeout: .now() + Self.drainTimeout) == .timedOut {
+            link.shutdown(SHUT_RDWR)
+            link.readerDone.wait()
+        }
         stateLock.lock()
         lastFailure = link.wasRejected ? .connectionLimit : .connectionLost
         stateLock.unlock()
@@ -321,19 +349,42 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard liveGeneration == generation else { return false }
-        pending[request.key] = request.id
+        pending[request.key] = (request.id, false)
         return true
     }
 
-    /// Takes the unanswered requests of connection `generation`, once: the
-    /// reader and the writer can both notice a connection ending, and only
-    /// the first of them answers for it.
-    private func endLive(generation: Int) -> [Data: MCPJSON]? {
+    /// Records that a request's line was written whole. `true` when its
+    /// connection ended before this could be recorded and the app has not
+    /// answered it: the bridge has to.
+    private func markSent(_ key: Data, generation: Int) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard liveGeneration == generation else { return nil }
+        guard liveGeneration == generation else { return endedWhileWriting.remove(key) != nil }
+        pending[key]?.isSent = true
+        return false
+    }
+
+    /// Takes back a request whose line could not be written.
+    private func unregister(_ key: Data, generation: Int) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if liveGeneration == generation {
+            pending[key] = nil
+        } else {
+            endedWhileWriting.remove(key)
+        }
+    }
+
+    /// Takes the unanswered requests of connection `generation`, once. Only
+    /// the connection's reader calls this, after it has read everything the
+    /// app sent, so no request is answered both by the app and by the bridge.
+    private func endLive(generation: Int) -> [MCPJSON] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard liveGeneration == generation else { return [] }
         liveGeneration = nil
-        let orphans = pending
+        let orphans = pending.values.filter(\.isSent).map(\.id)
+        endedWhileWriting.formUnion(pending.filter { !$0.value.isSent }.keys)
         pending = [:]
         return orphans
     }
@@ -410,7 +461,7 @@ final class MCPStdioBridgeSession: @unchecked Sendable {
             // ends the session.
             finish(MCPStdioBridge.ExitCode.ok)
         } else {
-            for orphan in (orphans ?? [:]).values {
+            for orphan in orphans {
                 answer(orphan, failure: wasRejected ? .connectionLimit : .connectionLost)
             }
         }

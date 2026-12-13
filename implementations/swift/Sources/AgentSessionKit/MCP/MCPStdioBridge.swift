@@ -260,30 +260,51 @@ public struct MCPStdioBridge: Sendable {
 
     // MARK: - Plumbing
 
-    static func connect(to path: String) -> Int32? {
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(path.utf8)
-        guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) - 1 else { return nil }
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in
-            guard let base = raw.baseAddress else { return }
-            base.initializeMemory(as: UInt8.self, repeating: 0, count: raw.count)
-            base.copyMemory(from: pathBytes, byteCount: pathBytes.count)
-        }
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-
+    /// A blocking, connected socket, or `nil` when nobody accepted within
+    /// `timeout` seconds.
+    ///
+    /// The connect itself is non-blocking: an `AF_UNIX` connect against a
+    /// listener whose backlog is full parks until a slot opens, and a caller
+    /// that promised an answer by a deadline cannot wait on that.
+    static func connect(to path: String, timeout: TimeInterval = 5) -> Int32? {
+        guard var address = MCPSocketServer.unixAddress(for: path) else { return nil }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        if fd >= 0 { MCPSocketServer.setNoSIGPIPE(fd) }
         guard fd >= 0 else { return nil }
+        MCPSocketServer.setNoSIGPIPE(fd)
+        let flags = fcntl(fd, F_GETFL)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
         let result = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
                 Darwin.connect(fd, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard result == 0 else {
-            close(fd)
-            return nil
+        if result != 0 {
+            guard errno == EINPROGRESS || errno == EAGAIN || errno == EALREADY || errno == EINTR else {
+                close(fd)
+                return nil
+            }
+            let deadline = Date().addingTimeInterval(max(0, timeout))
+            var isConnected = false
+            while true {
+                let remaining = max(0, deadline.timeIntervalSinceNow)
+                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&descriptor, 1, Int32(min(remaining * 1_000, Double(Int32.max))))
+                if ready < 0, errno == EINTR { continue }
+                if ready > 0 {
+                    var pending: Int32 = 0
+                    var length = socklen_t(MemoryLayout<Int32>.size)
+                    isConnected = getsockopt(fd, SOL_SOCKET, SO_ERROR, &pending, &length) == 0 && pending == 0
+                }
+                break
+            }
+            guard isConnected else {
+                close(fd)
+                return nil
+            }
         }
+        // Reads and writes on the bridge are blocking by design.
+        _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
         return fd
     }
 }

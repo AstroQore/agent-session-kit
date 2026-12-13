@@ -461,7 +461,7 @@ public final class MCPSocketServer: @unchecked Sendable {
     // MARK: - Address + liveness
 
     /// `nil` when the path cannot fit in `sun_path`.
-    private static func unixAddress(for path: String) -> sockaddr_un? {
+    static func unixAddress(for path: String) -> sockaddr_un? {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)

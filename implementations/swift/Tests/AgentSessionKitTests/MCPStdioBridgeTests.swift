@@ -369,6 +369,95 @@ final class MCPStdioBridgeTests: XCTestCase {
         }
     }
 
+    func testAnInitializeThatReconnectsIsSentOnce() throws {
+        let first = MCPSocketServer(handler: EchoBridgeHandler(), socketPath: socketPath)
+        try first.start()
+        socketServer = first
+        let bridge = startBridge(config())
+        try waitUntil("the bridge connected") { first.connectionCount == 1 }
+
+        // The app restarts before the client has said anything.
+        first.stop()
+        let recorder = RecordingBridgeHandler()
+        let second = MCPSocketServer(handler: recorder, socketPath: socketPath)
+        try second.start()
+        socketServer = second
+
+        try write(MCPSocketTestClient.line(id: 1, method: "initialize"), to: bridge.input)
+        let initialize = try bridge.reader.next()
+        XCTAssertEqual(initialize["id"]?.intValue, 1)
+        XCTAssertEqual(initialize["result"]?["method"]?.stringValue, "initialize")
+        try write(MCPSocketTestClient.line(id: nil, method: "notifications/initialized"), to: bridge.input)
+        try write(MCPSocketTestClient.line(id: 2, method: "tools/list"), to: bridge.input)
+        XCTAssertEqual(try bridge.reader.next()["id"]?.intValue, 2)
+        try waitUntil("the app saw all three lines") { recorder.methods.count >= 3 }
+        XCTAssertEqual(recorder.methods.sorted(), ["initialize", "notifications/initialized", "tools/list"])
+
+        try bridge.input.fileHandleForWriting.close()
+        wait(for: [bridge.finished], timeout: 10)
+    }
+
+    func testAReplySentJustBeforeTheAppClosesIsDeliveredAndNotAnsweredTwice() throws {
+        let listener = try RawListener(path: socketPath)
+        defer { listener.close() }
+        let bridge = startBridge(config())
+        let first = try listener.accept()
+
+        try write(MCPSocketTestClient.line(id: 1, method: "tools/call"), to: bridge.input)
+        _ = try first.readLine()
+        // The app answers and closes at once; the client's next request is
+        // already on its way and may be written to the dying connection.
+        try first.write(MCPResponse(id: 1, result: ["from": "app"]).framed())
+        first.close()
+        try write(MCPSocketTestClient.line(id: 2, method: "tools/call"), to: bridge.input)
+
+        let second = try listener.accept()
+        let resent = try second.readLine()
+        XCTAssertEqual(resent["id"]?.intValue, 2)
+        try second.write(MCPResponse(id: 2, result: ["from": "app"]).framed())
+
+        var seen: [Int: MCPJSON] = [:]
+        for _ in 0..<2 {
+            let line = try bridge.reader.next()
+            seen[line["id"]?.intValue ?? -1] = line
+        }
+        XCTAssertEqual(seen[1]?["result"]?["from"]?.stringValue, "app", "the app's own reply must arrive")
+        XCTAssertEqual(seen[2]?["result"]?["from"]?.stringValue, "app")
+        XCTAssertThrowsError(try bridge.reader.next(timeout: 0.3), "nothing is answered twice")
+
+        second.close()
+        try bridge.input.fileHandleForWriting.close()
+        wait(for: [bridge.finished], timeout: 10)
+    }
+
+    func testAListenerThatNeverAcceptsDoesNotParkARequestPastItsDeadline() throws {
+        let first = MCPSocketServer(handler: EchoBridgeHandler(), socketPath: socketPath)
+        try first.start()
+        socketServer = first
+        let bridge = startBridge(config())
+        try write(MCPSocketTestClient.line(id: 1, method: "ping"), to: bridge.input)
+        XCTAssertEqual(try bridge.reader.next()["id"]?.intValue, 1)
+        first.stop()
+
+        // Alive, but not accepting, and its backlog is full.
+        let listener = try RawListener(path: socketPath, backlog: 1)
+        defer { listener.close() }
+        let fillers = listener.fillBacklog()
+        defer { fillers.forEach { Darwin.close($0) } }
+
+        let started = Date()
+        try write(MCPSocketTestClient.line(id: 2, method: "tools/call"), to: bridge.input)
+        let answered = try bridge.reader.next(timeout: 5)
+        XCTAssertEqual(answered["id"]?.intValue, 2)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+        // Either the connect was refused or it was never accepted; both are
+        // an answer, and neither is the app's.
+        XCTAssertNotNil(answered["error"])
+
+        try bridge.input.fileHandleForWriting.close()
+        wait(for: [bridge.finished], timeout: 10)
+    }
+
     func testWithoutAReconnectTimeoutTheBridgeExitsWhenTheSocketCloses() throws {
         let socket = MCPSocketServer(
             handler: EchoBridgeHandler(),
@@ -447,6 +536,87 @@ private final class CallCounter: @unchecked Sendable {
         defer { lock.unlock() }
         value += 1
         return value
+    }
+}
+
+/// A bare listening socket the test drives by hand: it accepts when told to
+/// and answers exactly what the test writes, which a real `MCPSocketServer`
+/// cannot be made to do.
+private final class RawListener {
+    final class Peer {
+        private let reader: LineReader
+        private let fd: Int32
+        private var isClosed = false
+
+        init(fd: Int32) {
+            self.fd = fd
+            self.reader = LineReader(fd: fd)
+        }
+
+        func readLine() throws -> MCPJSON { try reader.next() }
+
+        func write(_ data: Data) throws {
+            let written = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            guard written == data.count else { throw LineReader.Failure(message: "write failed: \(errno)") }
+        }
+
+        func close() {
+            guard !isClosed else { return }
+            isClosed = true
+            Darwin.close(fd)
+        }
+    }
+
+    private let fd: Int32
+    private let path: String
+
+    init(path: String, backlog: Int32 = 8) throws {
+        guard var address = MCPSocketServer.unixAddress(for: path) else {
+            throw LineReader.Failure(message: "Socket path too long: \(path)")
+        }
+        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        self.path = path
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(fd, backlog) == 0 else {
+            throw LineReader.Failure(message: "bind/listen failed: \(errno)")
+        }
+    }
+
+    func accept(timeout: TimeInterval = 10) throws -> Peer {
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, Int32(timeout * 1_000)) > 0 else {
+            throw LineReader.Failure(message: "Nobody connected within \(timeout)s.")
+        }
+        let peer = Darwin.accept(fd, nil, nil)
+        guard peer >= 0 else { throw LineReader.Failure(message: "accept failed: \(errno)") }
+        MCPSocketServer.setNoSIGPIPE(peer)
+        return Peer(fd: peer)
+    }
+
+    /// Connections nobody will accept, opened without blocking, so the next
+    /// connect finds the backlog full.
+    func fillBacklog(count: Int = 16) -> [Int32] {
+        guard var address = MCPSocketServer.unixAddress(for: path) else { return [] }
+        return (0..<count).compactMap { _ in
+            let filler = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard filler >= 0 else { return nil }
+            MCPSocketServer.setNonBlocking(filler)
+            _ = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(filler, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            return filler
+        }
+    }
+
+    func close() {
+        Darwin.close(fd)
+        try? FileManager.default.removeItem(atPath: path)
     }
 }
 
