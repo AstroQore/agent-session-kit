@@ -101,9 +101,10 @@ public final class MCPSocketServer: @unchecked Sendable {
     /// task, so sixteen is not a realistic ceiling. Sixty-four stays well below
     /// the process descriptor budget while leaving room for a real task board.
     public static let maximumConnections = 64
-    /// Idle expiry is opt-in. A library cannot assume its client will respawn a
-    /// stdio child after an intentional EOF; hosts that own that lifecycle can
-    /// pass a timeout explicitly.
+    /// Idle expiry is opt-in. A library cannot assume every client connects
+    /// again after an intentional EOF; hosts whose clients do can pass a
+    /// timeout explicitly. `MCPStdioBridge` does: it stays alive without a
+    /// connection and reconnects on its next request.
     public static let defaultIdleTimeout: TimeInterval? = nil
     static let connectionLimitError = MCPRPCError(
         code: -32_098,
@@ -460,7 +461,7 @@ public final class MCPSocketServer: @unchecked Sendable {
     // MARK: - Address + liveness
 
     /// `nil` when the path cannot fit in `sun_path`.
-    private static func unixAddress(for path: String) -> sockaddr_un? {
+    static func unixAddress(for path: String) -> sockaddr_un? {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)

@@ -6,6 +6,46 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-13
+
+The stdio bridge outlives its socket connection. A host that links this
+version no longer loses an MCP client's whole session when the app restarts,
+updates, or reclaims an idle client. The default behaviour of
+`MCPStdioBridge.run` changes: it returns when the client closes stdin, not
+when the socket closes. Pass `reconnectTimeout: nil` to keep the old exit.
+
+### Changed
+
+- **`MCPStdioBridge` reconnects on demand.** The bridge used to exit zero as
+  soon as the app closed the socket, on the assumption that this meant the
+  app had quit. It also happens when the app restarts or updates, and when
+  `MCPSocketServer` reclaims an idle client (`idleTimeout`) — and MCP clients
+  such as Claude Code and Codex do not respawn a stdio server that exits
+  mid-session, so every later tool call failed (`Transport closed`,
+  `MCP server … is not connected`) until the user started a new session. The
+  bridge now stays alive without a connection, holding no client slot, and
+  connects again when the client sends its next line. The client's
+  `initialize` request and `notifications/initialized` are replayed on each
+  new connection; that `initialize` response is not forwarded again.
+- **Requests the app cannot answer get a JSON-RPC error.** A request sent
+  while the app is away waits up to `reconnectTimeout`, then is answered with
+  `notRunningMessage` as error `-32097`; later requests fail at once until a
+  connection succeeds. A request the app had taken but not answered when the
+  connection closed is answered with `connectionLostMessage` as `-32096` and
+  is not sent again. A full listener on reconnect answers with `-32098` and
+  `connectionLimitMessage`. Failing to connect at start, and a full listener
+  at start, still exit 1 and 2 with the message on stderr.
+- The bridge reads the `id` and `method` of each line to know which requests
+  are unanswered. Lines are still forwarded byte for byte, and a line that is
+  not JSON is forwarded untouched. A line cut off by a closing connection is
+  dropped instead of being glued to the next message.
+
+### Added
+
+- `MCPStdioBridgeConfig.reconnectTimeout` (default 5 s; `nil` restores the
+  one-connection bridge) and `MCPStdioBridgeConfig.connectionLostMessage`.
+  Both have defaults, so existing initializer calls compile unchanged.
+
 ## [0.14.0] - 2026-11-30
 
 Cursor's new agent transcripts, Mistral Vibe 3.1's unified store, and three
