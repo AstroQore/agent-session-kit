@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-22
+
+Session lists get cleaner and better titled. Claude Code workflow journals
+stop showing up as sessions, Codex threads pick up the names Codex gives
+them while the host runs, and untitled Codex rollouts find their first
+prompt. Bounded index passes also stop leaving large-headed Codex rollouts
+for a full pass. Additions only: a defaulted `revalidationInterval` on
+`CodexTitleHydrator`'s `init`, `JSONLHeadTail.headLines(url:count:guaranteedCount:softMaxBytes:)`,
+and a `session_index_meta` key, `codex_title_backfill`, that readers may
+ignore.
+
 ### Fixed
 
 - **Claude Code workflow journals are no longer sessions.** Discovery
