@@ -73,9 +73,14 @@ public final class CodexTitleHydrator: @unchecked Sendable {
         lastValidated = now
         if let cache, signature == cacheSignature { return cache }
         let loaded = Self.load(homeDirectory: homeDirectory, stateDatabase: signature.stateDatabase)
-        cache = loaded
+        // A reload adds to what this process already knew. A source that
+        // could not be read this time (Codex holds the database, the file
+        // is mid-rewrite) comes back short, and a title must not vanish
+        // from the list until that source next moves.
+        let merged = (cache ?? [:]).merging(loaded) { _, fresh in fresh }
+        cache = merged
         cacheSignature = signature
-        return loaded
+        return merged
     }
 
     /// Drop the cached merge so a later call re-reads both sources.

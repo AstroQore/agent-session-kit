@@ -148,6 +148,20 @@ final class CodexTitleHydratorTests: XCTestCase {
         XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
     }
 
+    /// A reload that cannot read a source keeps the titles already loaded.
+    func testAFailedReloadKeepsTheTitlesAlreadyLoaded() throws {
+        let database = home.appendingPathComponent(".codex/sqlite/state_5.sqlite")
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+        // The database becomes unreadable: its signature moves, the read fails.
+        try Data("not a database, and longer than before".utf8).write(to: database)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+    }
+
     /// Inside the interval a lookup is served from memory: no source is
     /// re-read per call, however many sessions an index pass hydrates.
     func testLookupsInsideTheIntervalAreServedFromTheCache() throws {

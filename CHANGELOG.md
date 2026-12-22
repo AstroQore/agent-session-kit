@@ -6,7 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.16.0] - 2026-12-22
+## [0.16.1] - 2026-12-22
+
+The `0.16.0` tag was pushed onto the 0.15.0 commit by mistake and never
+released; this is the first release of these changes.
 
 Session lists get cleaner and better titled. Claude Code workflow journals
 stop showing up as sessions, Codex threads pick up the names Codex gives
@@ -34,6 +37,9 @@ ignore.
   database with its `-wal`) at most once per `revalidationInterval`
   (default 5 s, a new defaulted `init` parameter) and reloads only when one
   moved.
+  A reload adds to what the process already loaded, so a source that
+  cannot be read for a moment (Codex holding the database) no longer
+  drops titles until that source next moves.
 - **Codex fallback titles look past the rollout preamble.** A current
   rollout writes `session_meta`, settings, developer, world-state and
   turn-context records first, and the first user message lands around line
