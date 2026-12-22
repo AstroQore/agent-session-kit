@@ -34,6 +34,12 @@ pub struct DiscoveredSession {
     pub size_bytes: u64,
 }
 
+/// Head records a Codex rollout is read from. A current rollout opens with
+/// `session_meta`, settings, developer, world-state and turn-context records,
+/// and its first user message — the title — lands around line 13, so ten
+/// lines missed it. The read stays inside [`jsonl::MAX_HEAD_BYTES`].
+const CODEX_HEAD_LINES: usize = 40;
+
 /// Enumerate Codex sessions under `<home>/.codex/sessions` (and
 /// `archived_sessions`), newest first, capped at `limit`.
 pub fn discover_codex(home: &Path, limit: usize) -> Vec<DiscoveredSession> {
@@ -49,7 +55,9 @@ pub fn discover_codex(home: &Path, limit: usize) -> Vec<DiscoveredSession> {
     files
         .into_iter()
         .filter_map(|(path, mtime, size)| {
-            let head = jsonl::head_json_lines(&path, 10).ok().unwrap_or_default();
+            let head = jsonl::head_json_lines(&path, CODEX_HEAD_LINES)
+                .ok()
+                .unwrap_or_default();
             let tail = jsonl::tail_json_lines(&path, jsonl::MAX_TAIL_BYTES)
                 .ok()
                 .unwrap_or_default();
@@ -725,6 +733,76 @@ mod tests {
         assert_eq!(claude[0].session_id, "aaaabbbb-cccc-dddd-eeee-ffff00001111");
         assert_eq!(claude[0].harness.as_deref(), Some("claudeCode"));
         assert_eq!(claude[0].title.as_deref(), Some("refactor storage"));
+    }
+
+    #[test]
+    fn codex_title_is_found_past_the_first_ten_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join(".codex/sessions/2026/08/30");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path =
+            sessions.join("rollout-2026-08-30T04-55-08-0199aaaa-1111-2222-3333-444455556666.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "{}", serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": "0199aaaa-1111-2222-3333-444455556666", "cwd": "/Users/example/proj"}
+        }))
+        .unwrap();
+        for index in 0..11 {
+            writeln!(f, "{}", serde_json::json!({
+                "type": "response_item",
+                "payload": {"type": "message", "role": "developer",
+                            "content": [{"type": "input_text", "text": format!("note {index}")}]}
+            }))
+            .unwrap();
+        }
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "rename the list header"}]}
+            })
+        )
+        .unwrap();
+        drop(f);
+
+        let found = discover_codex(dir.path(), 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title.as_deref(), Some("rename the list header"));
+    }
+
+    #[test]
+    fn claude_workflow_journals_are_not_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join(".claude/projects/-Users-example-proj");
+        let session = "aaaabbbb-cccc-dddd-eeee-ffff00001111";
+        let workflow = project
+            .join(session)
+            .join("subagents/workflows/wf_00000000-0000");
+        std::fs::create_dir_all(&workflow).unwrap();
+        let line = serde_json::json!({
+            "type": "user", "sessionId": session, "cwd": "/Users/example/proj",
+            "message": {"role": "user", "content": "refactor storage"}
+        });
+        std::fs::write(
+            project.join(format!("{session}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            workflow.join("journal.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "started", "sessionId": session})
+            ),
+        )
+        .unwrap();
+
+        let found = discover_claude(dir.path(), 10);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].source_path.ends_with(&format!("{session}.jsonl")));
     }
 
     #[test]

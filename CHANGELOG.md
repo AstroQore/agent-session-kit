@@ -23,6 +23,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   database with its `-wal`) at most once per `revalidationInterval`
   (default 5 s, a new defaulted `init` parameter) and reloads only when one
   moved.
+- **Codex fallback titles look past the rollout preamble.** A current
+  rollout writes `session_meta`, settings, developer, world-state and
+  turn-context records first, and the first user message lands around line
+  13 — past the ten-line head the title fallback searched. The header,
+  timestamps and model still come from those ten lines; the prompt search
+  goes on to 40 lines, inside the caller's `headByteLimit` or, without one,
+  512 KiB, and keeps `HumanPromptText`'s filtering. The Rust lane's
+  `discover_codex` reads 40 head records (inside its existing 1 MiB bound)
+  for the same reason.
+- **Untitled Codex rows are re-read once.** Rows an earlier build indexed
+  without a title rarely see their rollout change again, so the first
+  refresh after upgrading clears their cursors (recorded under the
+  `codex_title_backfill` key in `session_index_meta`, which readers may
+  ignore) and the following passes re-read them within their usual budgets.
 
 ## [0.15.0] - 2026-12-13
 

@@ -58,13 +58,22 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
     private func metadata(fileURL: URL, headByteLimit: Int?) throws -> SessionSummary {
         let fileSize = SessionParsing.fileSize(fileURL)
         let compressedHeadOnly = headByteLimit != nil && CodexRolloutFile.isCompressed(fileURL)
-        let rawHead = JSONLHeadTail.headLines(url: fileURL, count: 10, maxBytes: headByteLimit)
-        if let headByteLimit, !compressedHeadOnly, rawHead.count < 10, fileSize >= Int64(headByteLimit) {
+        let rawHead = headByteLimit.map {
+            JSONLHeadTail.headLines(url: fileURL, count: Self.promptHeadLineCount, maxBytes: $0)
+        } ?? JSONLHeadTail.headLines(
+            url: fileURL, count: Self.promptHeadLineCount,
+            guaranteedCount: Self.metadataHeadLineCount, softMaxBytes: Self.promptHeadByteLimit
+        )
+        if let headByteLimit, !compressedHeadOnly, rawHead.count < Self.metadataHeadLineCount,
+           fileSize >= Int64(headByteLimit) {
             // Incomplete head metadata must not replace richer rows or make
             // a later full refresh treat the file as already indexed.
             throw SessionIndexReadDeferred()
         }
-        let head = rawHead.compactMap(SessionParsing.json)
+        // The header, timestamps and model come from the fixed metadata
+        // window; only the fallback title looks further, parsing a line
+        // past it only while no prompt has turned up.
+        let head = Array(rawHead.prefix(Self.metadataHeadLineCount)).compactMap(SessionParsing.json)
         let meta = head.first { $0["type"] as? String == "session_meta" }?["payload"] as? [String: Any]
         let metaID = SessionParsing.firstString(meta?["id"], meta?["thread_id"])
         if compressedHeadOnly, metaID == nil { throw SessionIndexReadDeferred() }
@@ -97,7 +106,9 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
             SessionParsing.date($0["timestamp"])
         }.last ?? (compressedHeadOnly ? nil : SessionParsing.modificationDate(fileURL))
 
-        let prompt = firstUserText(head)
+        let prompt = firstUserText(head) ?? firstUserText(
+            rawHead.dropFirst(Self.metadataHeadLineCount).lazy.compactMap(SessionParsing.json)
+        )
         let hydrated = hydrator.thread(for: sessionID)
         let hydratedTitle = hydrated?.title.flatMap(HumanPromptText.instruction)
         let model = Self.model(in: head) ?? Self.model(in: tail)
@@ -125,6 +136,17 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
                 : JSONLHeadTail.lineCountIfSmall(url: fileURL) ?? SessionSummary.unknownMessageCount
         )
     }
+
+    /// Head lines the header, timestamps and model are read from.
+    static let metadataHeadLineCount = 10
+    /// How far the fallback title looks for the first prompt. A current
+    /// rollout opens with `session_meta` (its `base_instructions` alone can
+    /// be tens of kilobytes), settings, developer and context records, and
+    /// the first user message lands around line 13 and 200–400 KiB in.
+    static let promptHeadLineCount = 40
+    /// Where the prompt search stops reading once the metadata window is in,
+    /// when the caller set no head budget of its own.
+    static let promptHeadByteLimit = 512 * 1024
 
     /// Root session id for a guardian / Auto Review rollout, or nil for an
     /// ordinary Codex session.
@@ -169,7 +191,8 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
         return nil
     }
 
-    private func firstUserText(_ lines: [[String: Any]]) -> String? {
+    private func firstUserText<Lines: Sequence>(_ lines: Lines) -> String?
+    where Lines.Element == [String: Any] {
         for line in lines {
             guard line["type"] as? String == "response_item",
                   let payload = line["payload"] as? [String: Any],

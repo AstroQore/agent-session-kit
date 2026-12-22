@@ -165,6 +165,7 @@ public actor SessionIndexService {
 
     private var round: Round?
     private var activeRefresh: (full: Bool, task: Task<SessionIndexRefreshResult, Never>)?
+    private var scheduledTitleBackfill = false
 
     /// Body bytes committed in one SQLite/FTS5 transaction. The cap is on
     /// source excerpt bytes (not session count), so a batch remains bounded
@@ -272,6 +273,15 @@ public actor SessionIndexService {
             return result
         }
         if round?.indexBodies != indexBodies { round = nil }
+        if !scheduledTitleBackfill {
+            do {
+                try await store.scheduleUntitledCodexReread()
+                scheduledTitleBackfill = true
+            } catch {
+                // Retried on the next refresh; nothing else depends on it.
+                KitLog.warn("Session index: scheduling the Codex title backfill failed.")
+            }
+        }
 
         let budget: SessionIndexRefreshBudget?
         if case let .candidates(candidates, offset, limits) = request {

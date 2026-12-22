@@ -62,6 +62,24 @@ final class JSONLHeadTailTests: XCTestCase {
         XCTAssertEqual(text(JSONLHeadTail.headLines(url: small, count: 5, maxBytes: 1 << 20)).count, 2)
     }
 
+    /// The guaranteed lines are read however long they run; after them the
+    /// soft budget ends the head at the last line that finished inside it.
+    func testSoftHeadBudgetAppliesOnlyPastTheGuaranteedLines() throws {
+        let huge = "{\"blob\":\"" + String(repeating: "x", count: 200_000) + "\"}"
+        let url = try write(["{\"i\":0}", huge, "{\"i\":2}", "{\"i\":3}"])
+
+        let guaranteed = JSONLHeadTail.headLines(url: url, count: 4, guaranteedCount: 2, softMaxBytes: 32 * 1024)
+        XCTAssertEqual(guaranteed.count, 2)
+        XCTAssertEqual(guaranteed.last?.count, huge.utf8.count)
+
+        let roomy = JSONLHeadTail.headLines(url: url, count: 4, guaranteedCount: 1, softMaxBytes: 1 << 20)
+        XCTAssertEqual(text(roomy).suffix(2), ["{\"i\":2}", "{\"i\":3}"])
+
+        let small = try write(["{\"i\":0}", "{\"i\":1}", "{\"i\":2}"], name: "small-soft.jsonl")
+        XCTAssertEqual(text(JSONLHeadTail.headLines(url: small, count: 5, guaranteedCount: 1, softMaxBytes: 12)),
+                       ["{\"i\":0}"])
+    }
+
     func testLargeFileTailSeeksAndDropsThePartialFirstLine() throws {
         // ~100 KB: well past the 16 KB whole-read threshold, so the tail
         // window opens in the middle of a line.

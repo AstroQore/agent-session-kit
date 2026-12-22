@@ -40,6 +40,27 @@ public enum JSONLHeadTail {
     /// so one enormous (or newline-free) first record cannot pull a whole
     /// transcript into memory to learn a title.
     public static func headLines(url: URL, count: Int, maxBytes: Int? = nil) -> [Data] {
+        readHead(url: url, count: count, hardMaxBytes: maxBytes, softMaxBytes: nil, guaranteedCount: 0)
+    }
+
+    /// First `count` non-empty lines, of which the first `guaranteedCount`
+    /// are read however long they are — what `headLines(url:count:)` with
+    /// that count would return — and the rest only while they end inside
+    /// `softMaxBytes`. For a metadata pass that must keep its fixed window
+    /// and may look a little further for a title, but not into the body of
+    /// a long transcript.
+    public static func headLines(
+        url: URL, count: Int, guaranteedCount: Int, softMaxBytes: Int
+    ) -> [Data] {
+        readHead(
+            url: url, count: count, hardMaxBytes: nil,
+            softMaxBytes: softMaxBytes, guaranteedCount: guaranteedCount
+        )
+    }
+
+    private static func readHead(
+        url: URL, count: Int, hardMaxBytes: Int?, softMaxBytes: Int?, guaranteedCount: Int
+    ) -> [Data] {
         guard count > 0 else { return [] }
         guard let handle = SessionLogByteReader(url: url) else { return [] }
         defer { handle.close() }
@@ -48,10 +69,17 @@ public enum JSONLHeadTail {
         var buffer: [UInt8] = []
         var lineStart = 0
         var bytesRead = 0
+        // Bytes dropped from the front of `buffer`, so `discarded + i` is a
+        // file offset.
+        var discarded = 0
+        func softSpent() -> Bool {
+            out.count >= guaranteedCount && softMaxBytes.map { bytesRead >= $0 } == true
+        }
         do {
             while out.count < count,
-                  maxBytes.map({ bytesRead < $0 }) ?? true,
-                  let chunk = try handle.read(upToCount: maxBytes.map { min(chunkSize, $0 - bytesRead) } ?? chunkSize),
+                  hardMaxBytes.map({ bytesRead < $0 }) ?? true,
+                  !softSpent(),
+                  let chunk = try handle.read(upToCount: hardMaxBytes.map { min(chunkSize, $0 - bytesRead) } ?? chunkSize),
                   !chunk.isEmpty {
                 bytesRead += chunk.count
                 buffer.append(contentsOf: chunk)
@@ -60,6 +88,10 @@ public enum JSONLHeadTail {
                 while i < end {
                     if buffer[i] == 0x0A {
                         if i > lineStart {
+                            if out.count >= guaranteedCount,
+                               let softMaxBytes, discarded + i > softMaxBytes {
+                                return out
+                            }
                             out.append(Data(buffer[lineStart..<i]))
                         }
                         lineStart = i + 1
@@ -69,12 +101,13 @@ public enum JSONLHeadTail {
                 }
                 if lineStart > chunkSize {
                     buffer.removeFirst(lineStart)
+                    discarded += lineStart
                     lineStart = 0
                 }
             }
             // An unterminated remainder is a whole last line only when the
             // file ended; a spent budget leaves it partial, so it is dropped.
-            let exhausted = maxBytes.map { bytesRead >= $0 } ?? false
+            let exhausted = (hardMaxBytes.map { bytesRead >= $0 } ?? false) || softSpent()
             if out.count < count, !exhausted, lineStart < buffer.count {
                 let tail = Data(buffer[lineStart..<buffer.count])
                 if !tail.isEmpty { out.append(tail) }

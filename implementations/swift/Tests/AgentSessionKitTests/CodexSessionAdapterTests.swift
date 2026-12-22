@@ -150,6 +150,86 @@ final class CodexSessionAdapterTests: XCTestCase {
         XCTAssertEqual(updated.first?.providerVariant, original.providerVariant)
     }
 
+    // MARK: - Fallback title window
+
+    /// The records a current rollout writes ahead of the first prompt:
+    /// settings, a developer message, world state, turn context, events.
+    private func preambleLines(_ count: Int) -> [String] {
+        (0..<count).map { index in
+            switch index % 3 {
+            case 0:
+                return """
+                {"timestamp":"2026-02-03T05:58:52.000Z","type":"event_msg","payload":\
+                {"type":"thread_settings_applied","index":\(index)}}
+                """
+            case 1:
+                return """
+                {"timestamp":"2026-02-03T05:58:52.000Z","type":"response_item","payload":{"type":"message",\
+                "role":"developer","content":[{"type":"input_text","text":"Synthetic developer note \(index)"}]}}
+                """
+            default:
+                return turnContextLine(model: "fixture-model")
+            }
+        }
+    }
+
+    func testTheFallbackTitleIsFoundPastTheFirstTenLines() throws {
+        let lines = [metaLine()] + preambleLines(11) + [userMessageLine("Rename the list header")]
+        let url = try writeRollout(lines: lines)
+
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url).title, "Rename the list header")
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url, headByteLimit: 256 * 1024).title,
+                       "Rename the list header")
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url).model, "fixture-model")
+    }
+
+    func testTheWiderWindowStillSkipsInjectedContext() throws {
+        let lines = [metaLine()] + preambleLines(11) + [
+            userMessageLine("<environment_context>\n  <cwd>/Users/example/proj</cwd>\n</environment_context>"),
+            userMessageLine("Fix the empty titles")
+        ]
+        let url = try writeRollout(lines: lines)
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url).title, "Fix the empty titles")
+    }
+
+    /// Past the fixed metadata window the prompt search reads only up to its
+    /// own byte budget, so a huge early record does not pull in the rest.
+    func testThePromptSearchStopsAtItsByteBudget() throws {
+        let filler = """
+        {"timestamp":"2026-02-03T05:58:53.000Z","type":"event_msg","payload":{"type":"note",\
+        "text":"\(String(repeating: "x", count: CodexSessionAdapter.promptHeadByteLimit))"}}
+        """
+        let lines = [metaLine()] + preambleLines(9) + [filler, userMessageLine("Too far to read")]
+        let url = try writeRollout(lines: lines)
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertEqual(summary.sessionID, sessionID)
+        XCTAssertNil(summary.title)
+    }
+
+    /// Rows an earlier build left untitled are re-read once, although their
+    /// rollouts never changed again.
+    func testAnIndexRereadsUntitledCodexRowsOnce() async throws {
+        let lines = [metaLine()] + preambleLines(11) + [userMessageLine("Backfilled title")]
+        try writeRollout(lines: lines)
+        let discovered = try XCTUnwrap(adapter.discoverSessionFiles(homeDirectory: home.path).first)
+        let fingerprint = try XCTUnwrap(SessionChangeFingerprint.file(at: discovered))
+
+        let (service, store) = try makeIndex()
+        try await store.applyIndexBatch([SessionIndexStore.IndexBatchEntry(
+            summary: SessionSummary(provider: .codex, sessionID: sessionID, harness: .codex,
+                                    sourcePath: discovered.path),
+            pathHash: SessionIndexService.pathHash(discovered.path), path: discovered.path,
+            provider: .codex, mtimeNanos: fingerprint.mtimeNanos, size: fingerprint.size, excerpts: nil
+        )])
+
+        let result = await service.refreshIndexFully()
+        XCTAssertEqual(result.written, 1)
+        let rows = try await store.allSummaries()
+        XCTAssertEqual(rows.map(\.title), ["Backfilled title"])
+        let again = try await store.scheduleUntitledCodexReread()
+        XCTAssertEqual(again, 0)
+    }
+
     // MARK: - Harness
 
     /// Every Codex surface writes into the same rollout tree, and exactly one

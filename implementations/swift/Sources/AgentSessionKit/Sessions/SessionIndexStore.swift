@@ -780,6 +780,49 @@ public actor SessionIndexStore {
         }
     }
 
+    private static let codexTitleBackfillKey = "codex_title_backfill"
+
+    /// Once per index: mark every Codex row without a title for a re-read.
+    ///
+    /// Builds before this one read a Codex title from too short a head
+    /// window and from a title cache frozen at launch, so rows indexed then
+    /// can be untitled although the rollout or Codex's own index now names
+    /// them. Their files rarely change again, so nothing else would revisit
+    /// them. The cursors are cleared the way re-enabling body indexing clears
+    /// them; the bounded or full passes that follow re-read them under their
+    /// usual budgets. Returns how many sources were marked, `0` once done.
+    @discardableResult
+    func scheduleUntitledCodexReread() throws -> Int {
+        guard try scalarInt(
+            "SELECT 1 FROM session_index_meta WHERE key = ?", [.text(Self.codexTitleBackfillKey)]
+        ) == nil else { return 0 }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try run(
+                """
+                UPDATE session_files SET mtime_ns = ?, size = ?
+                 WHERE provider = ?
+                   AND session_row IN (
+                       SELECT id FROM sessions
+                        WHERE provider = ? AND (title IS NULL OR title = '')
+                   )
+                """,
+                [.integer(.min), .integer(.min),
+                 .text(SessionProvider.codex.rawValue), .text(SessionProvider.codex.rawValue)]
+            )
+            let marked = Int(sqlite3_changes(database))
+            try run(
+                "INSERT INTO session_index_meta(key, value) VALUES(?, '1')",
+                [.text(Self.codexTitleBackfillKey)]
+            )
+            try execute("COMMIT")
+            return marked
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
     public func setBodyIndexingMode(_ enabled: Bool) throws {
         try run(
             """
