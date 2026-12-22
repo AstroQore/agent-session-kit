@@ -46,6 +46,10 @@ public final class CodexTitleHydrator: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: Thread]?
     private var cacheSignature: SourceSignature?
+    /// The state database's rows as last read successfully. A reload that
+    /// cannot read the database merges these again, so the database keeps
+    /// its precedence over the side index.
+    private var stateRows: [Thread] = []
     private var lastValidated: TimeInterval?
 
     public init(
@@ -72,14 +76,22 @@ public final class CodexTitleHydrator: @unchecked Sendable {
         let signature = Self.signature(homeDirectory: homeDirectory)
         lastValidated = now
         if let cache, signature == cacheSignature { return cache }
-        let loaded = Self.load(homeDirectory: homeDirectory, stateDatabase: signature.stateDatabase)
         // A reload adds to what this process already knew. A source that
         // could not be read this time (Codex holds the database, the file
-        // is mid-rewrite) comes back short, and a title must not vanish
-        // from the list until that source next moves.
+        // is mid-rewrite) must not take a title off the list, and must not
+        // hand the database's precedence to an older side-index name.
+        let read = signature.stateDatabase.flatMap(Self.readStateThreads(at:))
+        let databaseFailed = signature.stateDatabase != nil && read == nil
+        if let read { stateRows = read }
+        let loaded = Self.merge(
+            sessionIndex: Self.sessionIndexThreads(homeDirectory: homeDirectory),
+            state: stateRows
+        )
         let merged = (cache ?? [:]).merging(loaded) { _, fresh in fresh }
         cache = merged
-        cacheSignature = signature
+        // A failed read is not remembered as read: the next check, one
+        // interval on, tries the database again even if nothing moved.
+        cacheSignature = databaseFailed ? nil : signature
         return merged
     }
 
@@ -88,6 +100,7 @@ public final class CodexTitleHydrator: @unchecked Sendable {
         lock.lock()
         cache = nil
         cacheSignature = nil
+        stateRows = []
         lastValidated = nil
         lock.unlock()
     }
@@ -127,9 +140,16 @@ public final class CodexTitleHydrator: @unchecked Sendable {
     }
 
     static func load(homeDirectory: String, stateDatabase: URL?) -> [String: Thread] {
-        var merged = sessionIndexThreads(homeDirectory: homeDirectory)
-        guard let database = stateDatabase else { return merged }
-        for thread in stateThreads(at: database) {
+        merge(
+            sessionIndex: sessionIndexThreads(homeDirectory: homeDirectory),
+            state: stateDatabase.map(stateThreads(at:)) ?? []
+        )
+    }
+
+    /// The side index, overlaid by the state database's rows.
+    static func merge(sessionIndex: [String: Thread], state: [Thread]) -> [String: Thread] {
+        var merged = sessionIndex
+        for thread in state {
             let key = thread.id.lowercased()
             merged[key] = Thread(
                 id: thread.id,
@@ -188,11 +208,17 @@ public final class CodexTitleHydrator: @unchecked Sendable {
     }
 
     static func stateThreads(at file: URL) -> [Thread] {
+        readStateThreads(at: file) ?? []
+    }
+
+    /// `nil` when the database could not be opened or queried, as opposed
+    /// to a database that holds no titled thread.
+    static func readStateThreads(at file: URL) -> [Thread]? {
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
         guard sqlite3_open_v2(file.path, &db, flags, nil) == SQLITE_OK, let db else {
             if db != nil { sqlite3_close_v2(db) }
-            return []
+            return nil
         }
         defer { sqlite3_close_v2(db) }
         // Codex writes to this database while the CLI runs; a short
@@ -204,23 +230,29 @@ public final class CodexTitleHydrator: @unchecked Sendable {
         let sql = "SELECT id, title, cwd FROM threads WHERE title <> ''"
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
             if statement != nil { sqlite3_finalize(statement) }
-            return []
+            return nil
         }
         defer { sqlite3_finalize(statement) }
 
         var out: [Thread] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let idText = sqlite3_column_text(statement, 0) else { continue }
-            let id = String(cString: idText)
-            guard !id.isEmpty else { continue }
-            let title = sqlite3_column_text(statement, 1).map { String(cString: $0) }
-            let cwd = sqlite3_column_text(statement, 2).map { String(cString: $0) }
-            out.append(Thread(
-                id: id,
-                title: SessionParsing.string(title),
-                cwd: SessionParsing.string(cwd)
-            ))
+        var step = sqlite3_step(statement)
+        while step == SQLITE_ROW {
+            if let idText = sqlite3_column_text(statement, 0) {
+                let id = String(cString: idText)
+                if !id.isEmpty {
+                    let title = sqlite3_column_text(statement, 1).map { String(cString: $0) }
+                    let cwd = sqlite3_column_text(statement, 2).map { String(cString: $0) }
+                    out.append(Thread(
+                        id: id,
+                        title: SessionParsing.string(title),
+                        cwd: SessionParsing.string(cwd)
+                    ))
+                }
+            }
+            step = sqlite3_step(statement)
         }
-        return out
+        // Anything but a clean end (a lock that outlasted the busy timeout,
+        // a corrupt page) is a failed read, not a short list.
+        return step == SQLITE_DONE ? out : nil
     }
 }

@@ -162,6 +162,31 @@ final class CodexTitleHydratorTests: XCTestCase {
         XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
     }
 
+    /// The database outranks the side index, and keeps doing so through a
+    /// reload that cannot read it; once it reads again, its new title wins.
+    func testAFailedDatabaseReadKeepsItsPrecedenceAndIsRetried() throws {
+        let database = home.appendingPathComponent(".codex/sqlite/state_5.sqlite")
+        try writeSessionIndex(["{\"id\":\"\(sessionID)\",\"thread_name\":\"Older side-index name\"}"])
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+
+        try Data("not a database, and longer than before".utf8).write(to: database)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+
+        // Readable again with the same size and time would not move the
+        // signature; the failed read must be retried anyway.
+        try FileManager.default.removeItem(at: database)
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Renamed in the database", cwd: "/Users/example/proj")]
+        )
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Renamed in the database")
+    }
+
     /// Inside the interval a lookup is served from memory: no source is
     /// re-read per call, however many sessions an index pass hydrates.
     func testLookupsInsideTheIntervalAreServedFromTheCache() throws {
