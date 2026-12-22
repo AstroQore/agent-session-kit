@@ -29,9 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   13 — past the ten-line head the title fallback searched. The header,
   timestamps and model still come from those ten lines; the prompt search
   goes on to 40 lines, inside the caller's `headByteLimit` or, without one,
-  512 KiB, and keeps `HumanPromptText`'s filtering. The Rust lane's
-  `discover_codex` reads 40 head records (inside its existing 1 MiB bound)
-  for the same reason.
+  512 KiB, and keeps `HumanPromptText`'s filtering. It reads past the ten
+  lines only when they hold no prompt, continuing from where they ended, so a
+  rollout whose prompt is already there costs no more than before. The Rust
+  lane's `discover_codex` does the same: ten head records, and only without a
+  title on to 40 (inside its existing 1 MiB bound).
 - **Untitled Codex rows are re-read once.** Rows an earlier build indexed
   without a title rarely see their rollout change again, so the first
   refresh after upgrading clears their cursors (recorded under the

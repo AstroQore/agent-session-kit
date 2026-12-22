@@ -34,11 +34,51 @@ pub struct DiscoveredSession {
     pub size_bytes: u64,
 }
 
-/// Head records a Codex rollout is read from. A current rollout opens with
+/// Head records a Codex rollout's metadata is read from.
+const CODEX_METADATA_HEAD_LINES: usize = 10;
+/// How far the fallback title looks. A current rollout opens with
 /// `session_meta`, settings, developer, world-state and turn-context records,
 /// and its first user message — the title — lands around line 13, so ten
 /// lines missed it. The read stays inside [`jsonl::MAX_HEAD_BYTES`].
 const CODEX_HEAD_LINES: usize = 40;
+
+/// Head records of a Codex rollout: the first ten, and only when none of
+/// them carries a title, on to [`CODEX_HEAD_LINES`] — so a rollout whose
+/// prompt is already in the metadata window costs no more than the window.
+fn codex_head(path: &Path) -> (Vec<serde_json::Value>, jsonl::ReadStats) {
+    let mut head = Vec::new();
+    let mut titled = false;
+    let stats = jsonl::for_each_json_line_bounded(path, jsonl::MAX_HEAD_BYTES, |value| {
+        titled = titled || codex_user_title(&value).is_some();
+        head.push(value);
+        head.len() < CODEX_HEAD_LINES && !(titled && head.len() >= CODEX_METADATA_HEAD_LINES)
+    })
+    .unwrap_or(jsonl::ReadStats {
+        bytes_read: 0,
+        truncated: false,
+    });
+    (head, stats)
+}
+
+/// The fallback title a Codex record carries: a human user message's text,
+/// without the IDE envelope or machine context.
+fn codex_user_title(line: &serde_json::Value) -> Option<String> {
+    if line.get("type").and_then(|v| v.as_str()) != Some("response_item") {
+        return None;
+    }
+    let payload = line.get("payload")?;
+    if payload.get("type").and_then(|v| v.as_str()) != Some("message")
+        || payload.get("role").and_then(|v| v.as_str()) != Some("user")
+    {
+        return None;
+    }
+    payload
+        .get("content")
+        .and_then(message_content_text)
+        .map(|text| strip_codex_ide_envelope(&text))
+        .and_then(|text| human_title_text(&text))
+        .map(|text| truncate_title(&text))
+}
 
 /// Enumerate Codex sessions under `<home>/.codex/sessions` (and
 /// `archived_sessions`), newest first, capped at `limit`.
@@ -55,9 +95,7 @@ pub fn discover_codex(home: &Path, limit: usize) -> Vec<DiscoveredSession> {
     files
         .into_iter()
         .filter_map(|(path, mtime, size)| {
-            let head = jsonl::head_json_lines(&path, CODEX_HEAD_LINES)
-                .ok()
-                .unwrap_or_default();
+            let (head, _) = codex_head(&path);
             let tail = jsonl::tail_json_lines(&path, jsonl::MAX_TAIL_BYTES)
                 .ok()
                 .unwrap_or_default();
@@ -79,19 +117,8 @@ pub fn discover_codex(home: &Path, limit: usize) -> Vec<DiscoveredSession> {
                             cwd = nonempty_json_string(payload.get("cwd"));
                         }
                     }
-                } else if line_type == Some("response_item") && title.is_none() {
-                    if let Some(payload) = line.get("payload") {
-                        if payload.get("type").and_then(|v| v.as_str()) == Some("message")
-                            && payload.get("role").and_then(|v| v.as_str()) == Some("user")
-                        {
-                            title = payload
-                                .get("content")
-                                .and_then(message_content_text)
-                                .map(|text| strip_codex_ide_envelope(&text))
-                                .and_then(|text| human_title_text(&text))
-                                .map(|text| truncate_title(&text));
-                        }
-                    }
+                } else if title.is_none() {
+                    title = codex_user_title(line);
                 }
             }
             let filename_id = session_id_from_rollout_name(&path);
@@ -771,6 +798,60 @@ mod tests {
         let found = discover_codex(dir.path(), 10);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title.as_deref(), Some("rename the list header"));
+    }
+
+    #[test]
+    fn codex_head_stops_at_the_metadata_window_when_it_holds_a_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut window = String::new();
+        window.push_str(&format!(
+            "{}\n",
+            serde_json::json!({"type": "session_meta", "payload": {"id": "0199aaaa-1111-2222-3333-444455556666"}})
+        ));
+        for index in 0..8 {
+            window.push_str(&format!(
+                "{}\n",
+                serde_json::json!({"type": "event_msg", "payload": {"type": "note", "index": index}})
+            ));
+        }
+        let user = |text: &str| {
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": text}]}
+            })
+        };
+        window.push_str(&format!("{}\n", user("early prompt")));
+        let mut contents = window.clone();
+        contents.push_str(&format!(
+            "{}\n",
+            serde_json::json!({"type": "event_msg", "payload": {"text": "x".repeat(512 * 1024)}})
+        ));
+        contents.push_str(&format!("{}\n", user("never read")));
+        std::fs::write(&path, contents).unwrap();
+
+        let (head, stats) = codex_head(&path);
+        assert_eq!(head.len(), CODEX_METADATA_HEAD_LINES);
+        assert_eq!(stats.bytes_read, window.len() as u64);
+
+        // Without a title in the window the read goes on to find one.
+        let later = dir.path().join("later.jsonl");
+        let mut contents = String::new();
+        for index in 0..12 {
+            contents.push_str(&format!(
+                "{}\n",
+                serde_json::json!({"type": "event_msg", "payload": {"index": index}})
+            ));
+        }
+        contents.push_str(&format!("{}\n", user("later prompt")));
+        std::fs::write(&later, contents).unwrap();
+        let (head, _) = codex_head(&later);
+        assert_eq!(head.len(), 13);
+        assert_eq!(
+            head.iter().find_map(codex_user_title).as_deref(),
+            Some("later prompt")
+        );
     }
 
     #[test]

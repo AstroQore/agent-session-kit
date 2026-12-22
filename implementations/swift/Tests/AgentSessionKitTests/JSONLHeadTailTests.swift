@@ -80,6 +80,21 @@ final class JSONLHeadTailTests: XCTestCase {
                        ["{\"i\":0}"])
     }
 
+    /// A resumed head read continues after the last line it returned,
+    /// without reading the start of the file again.
+    func testAHeadReaderResumesWhereItStopped() throws {
+        let url = try write((0..<6).map { "{\"i\":\($0)}" })
+        let reader = try XCTUnwrap(JSONLHeadReader(url: url))
+        defer { reader.close() }
+        XCTAssertEqual(text(reader.lines(count: 2)), ["{\"i\":0}", "{\"i\":1}"])
+        let afterFirst = reader.bytesRead
+        XCTAssertEqual(text(reader.lines(count: 3)), ["{\"i\":2}", "{\"i\":3}", "{\"i\":4}"])
+        XCTAssertEqual(text(reader.lines(count: 5)), ["{\"i\":5}"])
+        XCTAssertEqual(reader.bytesRead, afterFirst, "a small file arrives in the first chunk")
+        XCTAssertEqual(reader.bytesRead, Int(JSONLHeadTail.fileSize(url)))
+        XCTAssertTrue(reader.lines(count: 1).isEmpty)
+    }
+
     func testLargeFileTailSeeksAndDropsThePartialFirstLine() throws {
         // ~100 KB: well past the 16 KB whole-read threshold, so the tail
         // window opens in the middle of a line.

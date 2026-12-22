@@ -58,22 +58,14 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
     private func metadata(fileURL: URL, headByteLimit: Int?) throws -> SessionSummary {
         let fileSize = SessionParsing.fileSize(fileURL)
         let compressedHeadOnly = headByteLimit != nil && CodexRolloutFile.isCompressed(fileURL)
-        let rawHead = headByteLimit.map {
-            JSONLHeadTail.headLines(url: fileURL, count: Self.promptHeadLineCount, maxBytes: $0)
-        } ?? JSONLHeadTail.headLines(
-            url: fileURL, count: Self.promptHeadLineCount,
-            guaranteedCount: Self.metadataHeadLineCount, softMaxBytes: Self.promptHeadByteLimit
-        )
-        if let headByteLimit, !compressedHeadOnly, rawHead.count < Self.metadataHeadLineCount,
+        let read = readHead(fileURL: fileURL, headByteLimit: headByteLimit)
+        if let headByteLimit, !compressedHeadOnly, read.metadataLineCount < Self.metadataHeadLineCount,
            fileSize >= Int64(headByteLimit) {
             // Incomplete head metadata must not replace richer rows or make
             // a later full refresh treat the file as already indexed.
             throw SessionIndexReadDeferred()
         }
-        // The header, timestamps and model come from the fixed metadata
-        // window; only the fallback title looks further, parsing a line
-        // past it only while no prompt has turned up.
-        let head = Array(rawHead.prefix(Self.metadataHeadLineCount)).compactMap(SessionParsing.json)
+        let head = read.head
         let meta = head.first { $0["type"] as? String == "session_meta" }?["payload"] as? [String: Any]
         let metaID = SessionParsing.firstString(meta?["id"], meta?["thread_id"])
         if compressedHeadOnly, metaID == nil { throw SessionIndexReadDeferred() }
@@ -106,9 +98,7 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
             SessionParsing.date($0["timestamp"])
         }.last ?? (compressedHeadOnly ? nil : SessionParsing.modificationDate(fileURL))
 
-        let prompt = firstUserText(head) ?? firstUserText(
-            rawHead.dropFirst(Self.metadataHeadLineCount).lazy.compactMap(SessionParsing.json)
-        )
+        let prompt = read.prompt
         let hydrated = hydrator.thread(for: sessionID)
         let hydratedTitle = hydrated?.title.flatMap(HumanPromptText.instruction)
         let model = Self.model(in: head) ?? Self.model(in: tail)
@@ -135,6 +125,41 @@ public struct CodexSessionAdapter: SessionProviderAdapter {
             messageCount: compressedHeadOnly ? SessionSummary.unknownMessageCount
                 : JSONLHeadTail.lineCountIfSmall(url: fileURL) ?? SessionSummary.unknownMessageCount
         )
+    }
+
+    /// What the head read found: the parsed metadata window, how many raw
+    /// lines it held, and the fallback title.
+    struct HeadRead {
+        var head: [[String: Any]]
+        var metadataLineCount: Int
+        var prompt: String?
+        /// Bytes taken from the file, for tests that bound the read.
+        var bytesRead: Int
+    }
+
+    /// The header, timestamps and model come from the fixed metadata window.
+    /// Only when that window holds no prompt does the fallback-title search
+    /// read on — continuing where the window ended, up to
+    /// `promptHeadLineCount` lines, inside the caller's head budget or, with
+    /// none, `promptHeadByteLimit` — so a rollout whose prompt is already in
+    /// the window costs no more than the window.
+    func readHead(fileURL: URL, headByteLimit: Int?) -> HeadRead {
+        guard let reader = JSONLHeadReader(url: fileURL) else {
+            return HeadRead(head: [], metadataLineCount: 0, prompt: nil, bytesRead: 0)
+        }
+        defer { reader.close() }
+        let window = reader.lines(count: Self.metadataHeadLineCount, hardMaxBytes: headByteLimit)
+        let head = window.compactMap(SessionParsing.json)
+        var prompt = firstUserText(head)
+        if prompt == nil, window.count == Self.metadataHeadLineCount {
+            let further = reader.lines(
+                count: Self.promptHeadLineCount - Self.metadataHeadLineCount,
+                hardMaxBytes: headByteLimit,
+                softMaxBytes: headByteLimit == nil ? Self.promptHeadByteLimit : nil
+            )
+            prompt = firstUserText(further.lazy.compactMap(SessionParsing.json))
+        }
+        return HeadRead(head: head, metadataLineCount: window.count, prompt: prompt, bytesRead: reader.bytesRead)
     }
 
     /// Head lines the header, timestamps and model are read from.

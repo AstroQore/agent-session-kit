@@ -31,7 +31,8 @@ public enum JSONLHeadTail {
     /// rollouts; past that, bounded work matters more than the last line.
     public static let compressedReadBudget: Int64 = 32 * 1024 * 1024
 
-    private static let chunkSize = 16 * 1024
+    /// Bytes a head read asks for at a time.
+    static let chunkSize = 16 * 1024
 
     /// First `count` non-empty lines, reading only as far as needed.
     ///
@@ -61,61 +62,12 @@ public enum JSONLHeadTail {
     private static func readHead(
         url: URL, count: Int, hardMaxBytes: Int?, softMaxBytes: Int?, guaranteedCount: Int
     ) -> [Data] {
-        guard count > 0 else { return [] }
-        guard let handle = SessionLogByteReader(url: url) else { return [] }
-        defer { handle.close() }
-
-        var out: [Data] = []
-        var buffer: [UInt8] = []
-        var lineStart = 0
-        var bytesRead = 0
-        // Bytes dropped from the front of `buffer`, so `discarded + i` is a
-        // file offset.
-        var discarded = 0
-        func softSpent() -> Bool {
-            out.count >= guaranteedCount && softMaxBytes.map { bytesRead >= $0 } == true
-        }
-        do {
-            while out.count < count,
-                  hardMaxBytes.map({ bytesRead < $0 }) ?? true,
-                  !softSpent(),
-                  let chunk = try handle.read(upToCount: hardMaxBytes.map { min(chunkSize, $0 - bytesRead) } ?? chunkSize),
-                  !chunk.isEmpty {
-                bytesRead += chunk.count
-                buffer.append(contentsOf: chunk)
-                let end = buffer.count
-                var i = lineStart
-                while i < end {
-                    if buffer[i] == 0x0A {
-                        if i > lineStart {
-                            if out.count >= guaranteedCount,
-                               let softMaxBytes, discarded + i > softMaxBytes {
-                                return out
-                            }
-                            out.append(Data(buffer[lineStart..<i]))
-                        }
-                        lineStart = i + 1
-                        if out.count >= count { return out }
-                    }
-                    i += 1
-                }
-                if lineStart > chunkSize {
-                    buffer.removeFirst(lineStart)
-                    discarded += lineStart
-                    lineStart = 0
-                }
-            }
-            // An unterminated remainder is a whole last line only when the
-            // file ended; a spent budget leaves it partial, so it is dropped.
-            let exhausted = (hardMaxBytes.map { bytesRead >= $0 } ?? false) || softSpent()
-            if out.count < count, !exhausted, lineStart < buffer.count {
-                let tail = Data(buffer[lineStart..<buffer.count])
-                if !tail.isEmpty { out.append(tail) }
-            }
-        } catch {
-            return out
-        }
-        return out
+        guard let reader = JSONLHeadReader(url: url) else { return [] }
+        defer { reader.close() }
+        return reader.lines(
+            count: count, guaranteedCount: guaranteedCount,
+            hardMaxBytes: hardMaxBytes, softMaxBytes: softMaxBytes
+        )
     }
 
     /// Last `count` non-empty lines.
@@ -269,6 +221,104 @@ public enum JSONLHeadTail {
         }
         if start < bytes.count {
             out.append(Data(bytes[start..<bytes.count]))
+        }
+        return out
+    }
+}
+
+/// A head read that can be resumed. Each `lines` call returns the lines
+/// after the last one the previous call returned, continuing from bytes
+/// already read instead of reading the start of the file again — so a
+/// caller can read a small window, inspect it, and only then decide to
+/// look further.
+///
+/// Byte budgets are file offsets counted from the start of the file (the
+/// decompressed stream, for a compressed log), not per call.
+final class JSONLHeadReader {
+    private let handle: SessionLogByteReader
+    private var buffer: [UInt8] = []
+    /// Start of the first line not yet returned, as an index into `buffer`.
+    private var lineStart = 0
+    /// Next index into `buffer` not yet scanned for a newline.
+    private var scanPosition = 0
+    /// Bytes dropped from the front of `buffer`, so `discarded + i` is a
+    /// file offset.
+    private var discarded = 0
+    private var reachedEnd = false
+    /// Bytes read from the file so far.
+    private(set) var bytesRead = 0
+
+    init?(url: URL) {
+        guard let handle = SessionLogByteReader(url: url) else { return nil }
+        self.handle = handle
+    }
+
+    func close() { handle.close() }
+
+    /// Up to `count` more non-empty lines. The first `guaranteedCount` of
+    /// them are read however long they run; the rest only while they end at
+    /// or before `softMaxBytes`. Nothing past `hardMaxBytes` is read at all,
+    /// and a line it cuts off is dropped.
+    func lines(
+        count: Int, guaranteedCount: Int = 0, hardMaxBytes: Int? = nil, softMaxBytes: Int? = nil
+    ) -> [Data] {
+        guard count > 0 else { return [] }
+        var out: [Data] = []
+        func softSpent() -> Bool {
+            out.count >= guaranteedCount && softMaxBytes.map { bytesRead >= $0 } == true
+        }
+        /// Moves complete lines from `buffer` to `out`; true once this call
+        /// has what it came for (or the soft budget ends it).
+        func drain() -> Bool {
+            while scanPosition < buffer.count {
+                if buffer[scanPosition] == 0x0A {
+                    if scanPosition > lineStart {
+                        if out.count >= guaranteedCount,
+                           let softMaxBytes, discarded + scanPosition > softMaxBytes {
+                            return true
+                        }
+                        out.append(Data(buffer[lineStart..<scanPosition]))
+                    }
+                    lineStart = scanPosition + 1
+                    scanPosition += 1
+                    if out.count >= count { return true }
+                } else {
+                    scanPosition += 1
+                }
+            }
+            return false
+        }
+        do {
+            if drain() { return out }
+            while out.count < count, !reachedEnd,
+                  hardMaxBytes.map({ bytesRead < $0 }) ?? true,
+                  !softSpent() {
+                let ask = hardMaxBytes.map { min(JSONLHeadTail.chunkSize, $0 - bytesRead) }
+                    ?? JSONLHeadTail.chunkSize
+                guard let chunk = try handle.read(upToCount: ask), !chunk.isEmpty else {
+                    reachedEnd = true
+                    break
+                }
+                bytesRead += chunk.count
+                buffer.append(contentsOf: chunk)
+                if drain() { return out }
+                if lineStart > JSONLHeadTail.chunkSize {
+                    buffer.removeFirst(lineStart)
+                    discarded += lineStart
+                    scanPosition -= lineStart
+                    lineStart = 0
+                }
+            }
+            // An unterminated remainder is a whole last line only when the
+            // file ended; a spent budget leaves it partial, so it is dropped.
+            if out.count < count, reachedEnd, lineStart < buffer.count,
+               out.count < guaranteedCount || softMaxBytes.map({ discarded + buffer.count <= $0 }) ?? true {
+                out.append(Data(buffer[lineStart..<buffer.count]))
+                lineStart = buffer.count
+                scanPosition = buffer.count
+            }
+        } catch {
+            return out
         }
         return out
     }

@@ -261,6 +261,37 @@ final class CodexSessionAdapterTests: XCTestCase {
         XCTAssertNil(summary.title)
     }
 
+    /// A prompt inside the ten-line metadata window ends the head read
+    /// there: the line after it is a 2 MiB record that is not JSON at all,
+    /// and the read takes no more than the window plus one read chunk.
+    func testAPromptInsideTheMetadataWindowEndsTheHeadRead() throws {
+        let window = [metaLine()] + preambleLines(8) + [userMessageLine("Early prompt")]
+        let junk = String(repeating: "z", count: 2 * 1024 * 1024)
+        let url = try writeRollout(lines: window + [junk, userMessageLine("Never read")])
+        let windowBytes = window.reduce(0) { $0 + $1.utf8.count + 1 }
+
+        for limit in [nil, 4 * 1024 * 1024] as [Int?] {
+            let read = adapter.readHead(fileURL: url, headByteLimit: limit)
+            XCTAssertEqual(read.prompt, "Early prompt")
+            XCTAssertEqual(read.metadataLineCount, CodexSessionAdapter.metadataHeadLineCount)
+            XCTAssertLessThanOrEqual(read.bytesRead, windowBytes + JSONLHeadTail.chunkSize)
+        }
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertEqual(summary.title, "Early prompt")
+        XCTAssertEqual(summary.model, "fixture-model")
+    }
+
+    /// Without a prompt in the window the search reads on from where the
+    /// window ended, past it.
+    func testAPromptPastTheMetadataWindowStillReadsOn() throws {
+        let window = [metaLine()] + preambleLines(9)
+        let url = try writeRollout(lines: window + preambleLines(2) + [userMessageLine("Later prompt")])
+        let windowBytes = window.reduce(0) { $0 + $1.utf8.count + 1 }
+        let read = adapter.readHead(fileURL: url, headByteLimit: nil)
+        XCTAssertEqual(read.prompt, "Later prompt")
+        XCTAssertGreaterThan(read.bytesRead, windowBytes)
+    }
+
     /// Rows an earlier build left untitled are re-read once, although their
     /// rollouts never changed again.
     func testAnIndexRereadsUntitledCodexRowsOnce() async throws {
