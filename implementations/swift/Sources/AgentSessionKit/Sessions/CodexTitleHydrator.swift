@@ -15,6 +15,12 @@ import SQLite3
 /// schema that has moved on again all degrade to "no titles" — never to
 /// a thrown error, because a session list without titles is still a
 /// usable session list.
+///
+/// The merge is cached and follows its sources: at most once per
+/// `revalidationInterval` a lookup re-stats the side index and the state
+/// database (with its `-wal`), and reloads the merge only when one of them
+/// moved. A thread Codex named after the cache was filled therefore gets
+/// its title on a later lookup, without re-reading either source per call.
 public final class CodexTitleHydrator: @unchecked Sendable {
     public struct Thread: Hashable, Sendable {
         public let id: String
@@ -22,12 +28,32 @@ public final class CodexTitleHydrator: @unchecked Sendable {
         public let cwd: String?
     }
 
+    /// What a reload read, compared before the next one. `nil` members
+    /// are sources that were absent.
+    struct SourceSignature: Equatable {
+        let sessionIndex: SessionChangeFingerprint?
+        let stateDatabase: URL?
+        let stateFingerprint: SessionChangeFingerprint?
+    }
+
+    /// How long a loaded merge is served before its sources are stat'ed
+    /// again. A session indexed inside this window may keep its fallback
+    /// title until its rollout next changes.
+    public static let defaultRevalidationInterval: TimeInterval = 5
+
     private let homeDirectory: String
+    private let revalidationInterval: TimeInterval
     private let lock = NSLock()
     private var cache: [String: Thread]?
+    private var cacheSignature: SourceSignature?
+    private var lastValidated: TimeInterval?
 
-    public init(homeDirectory: String = RealHomeDirectory.path) {
+    public init(
+        homeDirectory: String = RealHomeDirectory.path,
+        revalidationInterval: TimeInterval = CodexTitleHydrator.defaultRevalidationInterval
+    ) {
         self.homeDirectory = homeDirectory
+        self.revalidationInterval = max(0, revalidationInterval)
     }
 
     /// Thread record for a session id, loading both sources on first
@@ -39,9 +65,16 @@ public final class CodexTitleHydrator: @unchecked Sendable {
     public func threads() -> [String: Thread] {
         lock.lock()
         defer { lock.unlock() }
-        if let cache { return cache }
-        let loaded = Self.load(homeDirectory: homeDirectory)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cache, let lastValidated, now - lastValidated < revalidationInterval {
+            return cache
+        }
+        let signature = Self.signature(homeDirectory: homeDirectory)
+        lastValidated = now
+        if let cache, signature == cacheSignature { return cache }
+        let loaded = Self.load(homeDirectory: homeDirectory, stateDatabase: signature.stateDatabase)
         cache = loaded
+        cacheSignature = signature
         return loaded
     }
 
@@ -49,6 +82,8 @@ public final class CodexTitleHydrator: @unchecked Sendable {
     public func invalidate() {
         lock.lock()
         cache = nil
+        cacheSignature = nil
+        lastValidated = nil
         lock.unlock()
     }
 
@@ -66,9 +101,29 @@ public final class CodexTitleHydrator: @unchecked Sendable {
 
     // MARK: - Loading
 
+    static func sessionIndexURL(homeDirectory: String) -> URL {
+        URL(fileURLWithPath: homeDirectory).appendingPathComponent(".codex/session_index.jsonl")
+    }
+
+    /// Three `stat`s and two short directory listings; no file is opened.
+    static func signature(homeDirectory: String) -> SourceSignature {
+        let database = stateDatabaseURL(homeDirectory: homeDirectory)
+        return SourceSignature(
+            sessionIndex: try? SessionChangeFingerprint.statFingerprint(
+                sessionIndexURL(homeDirectory: homeDirectory).path
+            ).get(),
+            stateDatabase: database,
+            stateFingerprint: database.flatMap(SessionChangeFingerprint.file(at:))
+        )
+    }
+
     static func load(homeDirectory: String) -> [String: Thread] {
+        load(homeDirectory: homeDirectory, stateDatabase: stateDatabaseURL(homeDirectory: homeDirectory))
+    }
+
+    static func load(homeDirectory: String, stateDatabase: URL?) -> [String: Thread] {
         var merged = sessionIndexThreads(homeDirectory: homeDirectory)
-        guard let database = stateDatabaseURL(homeDirectory: homeDirectory) else { return merged }
+        guard let database = stateDatabase else { return merged }
         for thread in stateThreads(at: database) {
             let key = thread.id.lowercased()
             merged[key] = Thread(
@@ -81,7 +136,7 @@ public final class CodexTitleHydrator: @unchecked Sendable {
     }
 
     static func sessionIndexThreads(homeDirectory: String) -> [String: Thread] {
-        let url = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".codex/session_index.jsonl")
+        let url = sessionIndexURL(homeDirectory: homeDirectory)
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
         var out: [String: Thread] = [:]
         _ = JSONLLineScanner.forEachLine(in: url) { lineData in

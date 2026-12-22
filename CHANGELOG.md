@@ -16,6 +16,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `<session id>/subagents/` is discovered now, and the next completed
   refresh prunes the rows an earlier build wrote, although the journals
   are still on disk.
+- **Codex titles follow Codex's own index.** `CodexTitleHydrator` loaded
+  `session_index.jsonl` and the state database once per process and never
+  again (`invalidate()` had no caller), so every thread named after the
+  host started kept no title. The merge now re-stats both sources (the
+  database with its `-wal`) at most once per `revalidationInterval`
+  (default 5 s, a new defaulted `init` parameter) and reloads only when one
+  moved.
 
 ## [0.15.0] - 2026-12-13
 
