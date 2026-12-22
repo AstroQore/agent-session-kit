@@ -38,9 +38,11 @@ enum SessionStoreLocator {
     }
 
     /// Whether a source discovery no longer hands out, but which is still on
-    /// disk, has been replaced by another source for the same session. The
-    /// index prunes such a row the way it prunes a deleted file, so a session
-    /// keeps one row across the switch; nothing in the v5 schema changes.
+    /// disk, has been replaced by another source for the same session — or
+    /// was never a session at all and an earlier build listed it anyway (a
+    /// Claude workflow journal). The index prunes such a row the way it
+    /// prunes a deleted file, so a session keeps one row across the switch;
+    /// nothing in the v5 schema changes.
     static func isSuperseded(provider: SessionProvider, path: String) -> Bool {
         let url = URL(fileURLWithPath: path)
         switch provider {
@@ -49,6 +51,10 @@ enum SessionStoreLocator {
                   let current = DeepSeekHarnessSessionAdapter.sessionFile(in: url.deletingLastPathComponent())
             else { return false }
             return current.standardizedFileURL.path != url.standardizedFileURL.path
+        case .claude:
+            // Earlier builds listed a workflow journal under a session's
+            // `subagents/` directory as a session of its own.
+            return ClaudeSessionAdapter.isInSubagentSidecar(url)
         case .cursor:
             return CursorAgentTranscript.isTranscript(url) && CursorAgentTranscript.hasStore(forTranscript: url)
         case .mistralVibe:

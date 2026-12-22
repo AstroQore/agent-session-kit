@@ -170,6 +170,69 @@ final class ClaudeSessionAdapterTests: XCTestCase {
         XCTAssertEqual(found.map(SessionTestPaths.canonical), [SessionTestPaths.canonical(url)])
     }
 
+    /// Workflow runs write `subagents/workflows/wf_<run>/journal.jsonl`
+    /// (started / launched / result events, some carrying the parent's
+    /// `sessionId`) and `subagents/model-calls/*.jsonl.record`. Neither is a
+    /// conversation, so neither may become a session row.
+    func testDiscoverySkipsEverythingUnderTheSubagentsSidecar() throws {
+        let url = try writeSession(lines: conversationLines)
+        let sidecar = url.deletingPathExtension().appendingPathComponent("subagents", isDirectory: true)
+        let workflow = sidecar.appendingPathComponent("workflows/wf_00000000-0000", isDirectory: true)
+        let calls = sidecar.appendingPathComponent("model-calls", isDirectory: true)
+        for directory in [workflow, calls] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try "{\"type\":\"started\",\"sessionId\":\"\(sessionID)\"}\n"
+            .write(to: workflow.appendingPathComponent("journal.jsonl"), atomically: true, encoding: .utf8)
+        try "{}\n".write(to: workflow.appendingPathComponent("agent-abc123.jsonl"), atomically: true, encoding: .utf8)
+        try "{}\n".write(to: calls.appendingPathComponent("calls.jsonl.record"), atomically: true, encoding: .utf8)
+
+        let found = adapter.discoverSessionFiles(homeDirectory: home.path)
+        XCTAssertEqual(found.map(SessionTestPaths.canonical), [SessionTestPaths.canonical(url)])
+    }
+
+    /// Only a `subagents` directory inside a session's own directory is a
+    /// sidecar; a project whose folder is literally called that is not.
+    func testAProjectFolderNamedSubagentsIsStillDiscovered() throws {
+        let url = try writeSession(lines: conversationLines, project: "subagents")
+        XCTAssertFalse(ClaudeSessionAdapter.isInSubagentSidecar(url))
+        let found = adapter.discoverSessionFiles(homeDirectory: home.path)
+        XCTAssertEqual(found.map(SessionTestPaths.canonical), [SessionTestPaths.canonical(url)])
+    }
+
+    /// An index an earlier build filled with journal rows drops them on the
+    /// next completed refresh, although the journal is still on disk, and
+    /// keeps the parent session's own row.
+    func testRefreshPrunesJournalRowsAnEarlierBuildIndexed() async throws {
+        let url = try writeSession(lines: conversationLines)
+        let workflow = url.deletingPathExtension()
+            .appendingPathComponent("subagents/workflows/wf_00000000-0000", isDirectory: true)
+        try FileManager.default.createDirectory(at: workflow, withIntermediateDirectories: true)
+        let journal = workflow.appendingPathComponent("journal.jsonl")
+        try "{\"type\":\"started\",\"sessionId\":\"\(sessionID)\"}\n"
+            .write(to: journal, atomically: true, encoding: .utf8)
+
+        let store = try SessionIndexStore(url: home.appendingPathComponent("index/test.sqlite3"))
+        try await store.applyIndexBatch([SessionIndexStore.IndexBatchEntry(
+            summary: SessionSummary(provider: .claude, sessionID: sessionID, harness: .claudeCode,
+                                    sourcePath: journal.path),
+            pathHash: SessionIndexService.pathHash(journal.path), path: journal.path,
+            provider: .claude, mtimeNanos: 1, size: 1, excerpts: nil
+        )])
+        let service = SessionIndexService(
+            homeDirectory: home.path, store: store,
+            registry: SessionProviderRegistry(adapters: [adapter]),
+            bodyIndexing: { false }
+        )
+
+        let result = await service.refreshIndexFully()
+        XCTAssertEqual(result.pruned, 1)
+        let rows = try await store.allSummaries()
+        XCTAssertEqual(rows.map(\.sourcePath).map { SessionTestPaths.canonical(URL(fileURLWithPath: $0)) },
+                       [SessionTestPaths.canonical(url)])
+        XCTAssertEqual(rows.map(\.sessionID), [sessionID])
+    }
+
     func testDiscoveryCoversTheAlternateConfigRoot() throws {
         let primary = try writeSession(lines: conversationLines)
         let alternate = try writeSession(

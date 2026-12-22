@@ -7,7 +7,10 @@ import Foundation
 /// A rollout may have a sibling directory named after its stem holding
 /// `subagents/agent-*.jsonl`. Those sidecar files are not sessions in
 /// their own right — they are excluded from discovery and removed
-/// together with their parent.
+/// together with their parent. Nothing else under `<session id>/subagents/`
+/// is a session either: workflow runs write
+/// `subagents/workflows/wf_<run>/journal.jsonl`, a log of run events with
+/// no conversation in it.
 public struct ClaudeSessionAdapter: SessionProviderAdapter {
     public let provider: SessionProvider = .claude
 
@@ -26,11 +29,30 @@ public struct ClaudeSessionAdapter: SessionProviderAdapter {
             SessionParsing.collectFiles(under: root) { url in
                 url.pathExtension == "jsonl"
                     && !url.lastPathComponent.hasPrefix(Self.subagentFilePrefix)
+                    && !Self.isInSubagentSidecar(url)
             }
         }
     }
 
     static let subagentFilePrefix = "agent-"
+    static let subagentDirectoryName = "subagents"
+
+    /// Whether `url` lies below a session's `<session id>/subagents/`
+    /// sidecar directory, at any depth. Only a `subagents` component whose
+    /// parent is UUID-shaped counts, so a project folder that happens to be
+    /// called `subagents` is not mistaken for a sidecar.
+    static func isInSubagentSidecar(_ url: URL) -> Bool {
+        let components = url.pathComponents.dropLast()
+        var previous: String?
+        for component in components {
+            if component == subagentDirectoryName,
+               let previous, CodexSessionAdapter.isUUIDShaped(previous) {
+                return true
+            }
+            previous = component
+        }
+        return false
+    }
 
     // MARK: - Metadata
 

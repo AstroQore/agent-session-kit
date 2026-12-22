@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Claude Code workflow journals are no longer sessions.** Discovery
+  skipped only `agent-*.jsonl` below a session's `subagents/` directory, so
+  each workflow run's `subagents/workflows/wf_<run>/journal.jsonl` (run
+  events, no conversation) was indexed as a session — named `journal`, or
+  under its parent's id so one id pointed at two files. Nothing below
+  `<session id>/subagents/` is discovered now, and the next completed
+  refresh prunes the rows an earlier build wrote, although the journals
+  are still on disk.
+
 ## [0.15.0] - 2026-12-13
 
 The stdio bridge outlives its socket connection. A host that links this

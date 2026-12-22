@@ -642,7 +642,8 @@ public actor SessionIndexStore {
                 // Gone, or still on disk but no longer the session's source:
                 // dsh moved to a newer format file, a Cursor transcript
                 // gained a store, a legacy Vibe session moved to the unified
-                // store. Either way discovery will not hand it out again.
+                // store, a Claude sidecar file was mistaken for a session.
+                // Either way discovery will not hand it out again.
                 confirmed.append(file)
             }
         }
