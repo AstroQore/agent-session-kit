@@ -116,6 +116,8 @@ final class CodexSessionAdapterTests: XCTestCase {
         XCTAssertEqual(summary.messageCount, rolloutLines.count)
     }
 
+    /// A bounded pass whose budget cannot pay for the whole source still
+    /// defers rather than overwrite a complete row with a partial header.
     func testBoundedMetadataDefersInsteadOfOverwritingACompleteHeader() async throws {
         let instructions = String(repeating: "x", count: 300 * 1024)
         let header = autoReviewMetaLine(parentSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
@@ -136,7 +138,8 @@ final class CodexSessionAdapterTests: XCTestCase {
 
         _ = try writeRollout(lines: lines + [userMessageLine("Append after a large header", timestamp: "2026-02-03T06:00:00.000Z")])
         let locator = URL(fileURLWithPath: original.sourcePath)
-        let result = await service.refreshIndexCandidates([.init(provider: .codex, url: locator)], budget: Self.budget)
+        let tight = SessionIndexRefreshBudget(maxFiles: 2, maxBytes: 600 * 1024, maxFileBytes: 600 * 1024)
+        let result = await service.refreshIndexCandidates([.init(provider: .codex, url: locator)], budget: tight)
         XCTAssertEqual(result.deferred, 1)
         XCTAssertEqual(result.written, 0)
         XCTAssertEqual(result.parsed, 0)
@@ -148,6 +151,208 @@ final class CodexSessionAdapterTests: XCTestCase {
         let updated = try await store.allSummaries()
         XCTAssertEqual(updated.first?.lastActiveAt, ISO8601DateFormatter.kitTest.date(from: "2026-02-03T06:00:00.000Z"))
         XCTAssertEqual(updated.first?.providerVariant, original.providerVariant)
+    }
+
+    /// A guardian rollout Codex Desktop forks with its parent's history
+    /// carries that history as its second record, often past a host's
+    /// head budget. Bounded passes used to defer it every time, and since
+    /// only a full pass revisits deferred sources, it never reached the
+    /// index. Now a bounded pass reads such a head whole when the budget
+    /// can pay for the entire source.
+    func testABoundedPassIndexesARolloutWhoseHeadOutgrowsTheHeadBudget() async throws {
+        let history = """
+        {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
+        {"message":"\(String(repeating: "h", count: 300 * 1024))"}}
+        """
+        let lines = [
+            autoReviewMetaLine(parentSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            history,
+            turnContextLine(model: "fixture-model"),
+            userMessageLine("Review the pending change")
+        ]
+        try writeRollout(lines: lines)
+        let (service, store) = try makeIndex()
+
+        let result = await service.refreshIndexBatch(budget: Self.budget)
+        XCTAssertEqual(result.deferred, 0)
+        XCTAssertEqual(result.written, 1)
+        let rows = try await store.allSummaries()
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.sessionID, sessionID)
+        XCTAssertEqual(row.providerVariant, "auto-review:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        XCTAssertEqual(row.model, "fixture-model")
+        XCTAssertEqual(row.title, "Review the pending change")
+
+        // The whole-head read is complete metadata: a full pass has nothing
+        // left to revisit.
+        let full = await service.refreshIndexFully()
+        XCTAssertEqual(full.written, 0)
+    }
+
+    /// A whole-source retry that fits a batch's budget, just not what is
+    /// left of this batch, ends the batch there — like a plan that does not
+    /// fit — so the next batch starts at that rollout instead of deferring it
+    /// to a full pass.
+    func testAWholeHeadRetryThatOutrunsThisBatchResumesInTheNext() async throws {
+        let otherID = "11111111-2222-3333-4444-555555555555"
+        let first = try writeRollout(
+            lines: [metaLine(id: otherID), userMessageLine("Spend the batch")], fileID: otherID
+        )
+        let history = """
+        {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
+        {"message":"\(String(repeating: "h", count: 300 * 1024))"}}
+        """
+        let second = try writeRollout(lines: [
+            autoReviewMetaLine(parentSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            history,
+            userMessageLine("Review the pending change")
+        ])
+        let candidates = [first, second].map { SessionIndexCandidate(provider: .codex, url: $0) }
+        let (service, store) = try makeIndex()
+        // Two 512 KiB plans fit; the second rollout's whole-source retry
+        // (~300 KiB) does not fit what is left, but would fit a fresh batch.
+        let budget = SessionIndexRefreshBudget(maxFiles: 4, maxBytes: 1200 * 1024, maxFileBytes: 1024 * 1024)
+
+        let batch = await service.refreshIndexCandidates(candidates, budget: budget)
+        XCTAssertEqual(batch.deferred, 0)
+        XCTAssertEqual(batch.written, 1)
+        XCTAssertEqual(batch.checked, 1)
+        XCTAssertEqual(batch.nextCandidateOffset, 1)
+        XCTAssertTrue(batch.hasMore)
+
+        let next = await service.refreshIndexCandidates(candidates, budget: budget, offset: batch.nextCandidateOffset)
+        XCTAssertEqual(next.deferred, 0)
+        XCTAssertEqual(next.written, 1)
+        XCTAssertFalse(next.hasMore)
+        let titles = try await store.allSummaries().compactMap(\.title).sorted()
+        XCTAssertEqual(titles, ["Review the pending change", "Spend the batch"])
+    }
+
+    func testAnOversizedHeadStillDefersWhenTheSourceExceedsThePerFileBudget() async throws {
+        let history = """
+        {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
+        {"message":"\(String(repeating: "h", count: 700 * 1024))"}}
+        """
+        try writeRollout(lines: [metaLine(), history, userMessageLine("Too large for this budget")])
+        let (service, store) = try makeIndex()
+
+        let small = SessionIndexRefreshBudget(maxFiles: 2, maxBytes: 16 * 1024 * 1024, maxFileBytes: 600 * 1024)
+        let result = await service.refreshIndexBatch(budget: small)
+        XCTAssertEqual(result.deferred, 1)
+        XCTAssertEqual(result.written, 0)
+        let rows = try await store.allSummaries()
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    // MARK: - Fallback title window
+
+    /// The records a current rollout writes ahead of the first prompt:
+    /// settings, a developer message, world state, turn context, events.
+    private func preambleLines(_ count: Int) -> [String] {
+        (0..<count).map { index in
+            switch index % 3 {
+            case 0:
+                return """
+                {"timestamp":"2026-02-03T05:58:52.000Z","type":"event_msg","payload":\
+                {"type":"thread_settings_applied","index":\(index)}}
+                """
+            case 1:
+                return """
+                {"timestamp":"2026-02-03T05:58:52.000Z","type":"response_item","payload":{"type":"message",\
+                "role":"developer","content":[{"type":"input_text","text":"Synthetic developer note \(index)"}]}}
+                """
+            default:
+                return turnContextLine(model: "fixture-model")
+            }
+        }
+    }
+
+    func testTheFallbackTitleIsFoundPastTheFirstTenLines() throws {
+        let lines = [metaLine()] + preambleLines(11) + [userMessageLine("Rename the list header")]
+        let url = try writeRollout(lines: lines)
+
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url).title, "Rename the list header")
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url, headByteLimit: 256 * 1024).title,
+                       "Rename the list header")
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url).model, "fixture-model")
+    }
+
+    func testTheWiderWindowStillSkipsInjectedContext() throws {
+        let lines = [metaLine()] + preambleLines(11) + [
+            userMessageLine("<environment_context>\n  <cwd>/Users/example/proj</cwd>\n</environment_context>"),
+            userMessageLine("Fix the empty titles")
+        ]
+        let url = try writeRollout(lines: lines)
+        XCTAssertEqual(try adapter.extractMetadata(fileURL: url).title, "Fix the empty titles")
+    }
+
+    /// Past the fixed metadata window the prompt search reads only up to its
+    /// own byte budget, so a huge early record does not pull in the rest.
+    func testThePromptSearchStopsAtItsByteBudget() throws {
+        let filler = """
+        {"timestamp":"2026-02-03T05:58:53.000Z","type":"event_msg","payload":{"type":"note",\
+        "text":"\(String(repeating: "x", count: CodexSessionAdapter.promptHeadByteLimit))"}}
+        """
+        let lines = [metaLine()] + preambleLines(9) + [filler, userMessageLine("Too far to read")]
+        let url = try writeRollout(lines: lines)
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertEqual(summary.sessionID, sessionID)
+        XCTAssertNil(summary.title)
+    }
+
+    /// A prompt inside the ten-line metadata window ends the head read
+    /// there: the line after it is a 2 MiB record that is not JSON at all,
+    /// and the read takes no more than the window plus one read chunk.
+    func testAPromptInsideTheMetadataWindowEndsTheHeadRead() throws {
+        let window = [metaLine()] + preambleLines(8) + [userMessageLine("Early prompt")]
+        let junk = String(repeating: "z", count: 2 * 1024 * 1024)
+        let url = try writeRollout(lines: window + [junk, userMessageLine("Never read")])
+        let windowBytes = window.reduce(0) { $0 + $1.utf8.count + 1 }
+
+        for limit in [nil, 4 * 1024 * 1024] as [Int?] {
+            let read = adapter.readHead(fileURL: url, headByteLimit: limit)
+            XCTAssertEqual(read.prompt, "Early prompt")
+            XCTAssertEqual(read.metadataLineCount, CodexSessionAdapter.metadataHeadLineCount)
+            XCTAssertLessThanOrEqual(read.bytesRead, windowBytes + JSONLHeadTail.chunkSize)
+        }
+        let summary = try adapter.extractMetadata(fileURL: url)
+        XCTAssertEqual(summary.title, "Early prompt")
+        XCTAssertEqual(summary.model, "fixture-model")
+    }
+
+    /// Without a prompt in the window the search reads on from where the
+    /// window ended, past it.
+    func testAPromptPastTheMetadataWindowStillReadsOn() throws {
+        let window = [metaLine()] + preambleLines(9)
+        let url = try writeRollout(lines: window + preambleLines(2) + [userMessageLine("Later prompt")])
+        let windowBytes = window.reduce(0) { $0 + $1.utf8.count + 1 }
+        let read = adapter.readHead(fileURL: url, headByteLimit: nil)
+        XCTAssertEqual(read.prompt, "Later prompt")
+        XCTAssertGreaterThan(read.bytesRead, windowBytes)
+    }
+
+    /// Rows an earlier build left untitled are re-read once, although their
+    /// rollouts never changed again.
+    func testAnIndexRereadsUntitledCodexRowsOnce() async throws {
+        let lines = [metaLine()] + preambleLines(11) + [userMessageLine("Backfilled title")]
+        try writeRollout(lines: lines)
+        let discovered = try XCTUnwrap(adapter.discoverSessionFiles(homeDirectory: home.path).first)
+        let fingerprint = try XCTUnwrap(SessionChangeFingerprint.file(at: discovered))
+
+        let (service, store) = try makeIndex()
+        try await store.applyIndexBatch([SessionIndexStore.IndexBatchEntry(
+            summary: SessionSummary(provider: .codex, sessionID: sessionID, harness: .codex,
+                                    sourcePath: discovered.path),
+            pathHash: SessionIndexService.pathHash(discovered.path), path: discovered.path,
+            provider: .codex, mtimeNanos: fingerprint.mtimeNanos, size: fingerprint.size, excerpts: nil
+        )])
+
+        let result = await service.refreshIndexFully()
+        XCTAssertEqual(result.written, 1)
+        let rows = try await store.allSummaries()
+        XCTAssertEqual(rows.map(\.title), ["Backfilled title"])
+        let again = try await store.scheduleUntitledCodexReread()
+        XCTAssertEqual(again, 0)
     }
 
     // MARK: - Harness

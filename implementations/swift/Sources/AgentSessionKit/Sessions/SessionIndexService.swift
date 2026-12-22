@@ -49,6 +49,13 @@ public struct SessionIndexReadPlan: Sendable {
 }
 
 /// A bounded metadata window could not safely reproduce the session's metadata.
+///
+/// Thrown from a read plan's metadata closure, a bounded pass retries a plain
+/// (uncompressed) source with the adapter's own `extractMetadata(fileURL:)`
+/// when the remaining budget covers the source's whole size. When only the
+/// rest of this batch's budget falls short, the batch ends there and the next
+/// one starts at that source; when no batch's budget could pay, the source
+/// counts as deferred and a full pass revisits it.
 public struct SessionIndexReadDeferred: Error, Sendable {
     public init() {}
 }
@@ -165,6 +172,7 @@ public actor SessionIndexService {
 
     private var round: Round?
     private var activeRefresh: (full: Bool, task: Task<SessionIndexRefreshResult, Never>)?
+    private var scheduledTitleBackfill = false
 
     /// Body bytes committed in one SQLite/FTS5 transaction. The cap is on
     /// source excerpt bytes (not session count), so a batch remains bounded
@@ -272,6 +280,15 @@ public actor SessionIndexService {
             return result
         }
         if round?.indexBodies != indexBodies { round = nil }
+        if !scheduledTitleBackfill {
+            do {
+                try await store.scheduleUntitledCodexReread()
+                scheduledTitleBackfill = true
+            } catch {
+                // Retried on the next refresh; nothing else depends on it.
+                KitLog.warn("Session index: scheduling the Codex title backfill failed.")
+            }
+        }
 
         let budget: SessionIndexRefreshBudget?
         if case let .candidates(candidates, offset, limits) = request {
@@ -521,6 +538,10 @@ public actor SessionIndexService {
         return result
     }
 
+    /// A deferred bounded read whose whole-source retry fits a batch's
+    /// budget, just not what is left of this one.
+    private struct WholeHeadNeedsFreshBatch: Error {}
+
     private struct PreparedChunk: Sendable {
         var checked = 0
         var changed = 0
@@ -563,6 +584,10 @@ public actor SessionIndexService {
                 continue
             }
             let plan: SessionIndexReadPlan?
+            // What reading the metadata without the plan's head bound would
+            // add, for a plain file whose bounded read is deferred.
+            var wholeHeadBytes: Int64?
+            var planBytes: Int64 = 0
             if let budget {
                 let sourceBytes = sourceSize(for: source)
                 plan = sourceBytes.flatMap {
@@ -585,6 +610,8 @@ public actor SessionIndexService {
                     break
                 }
                 result.bytes += bytes
+                if plan != nil { wholeHeadBytes = fallbackBytes }
+                planBytes = bytes
             } else {
                 plan = nil
             }
@@ -597,9 +624,38 @@ public actor SessionIndexService {
                     report(result.checked)
                     continue
                 }
+                var readWholeHead = false
                 let entry = try autoreleasepool {
-                    let summary = try plan?.extractMetadata()
-                        ?? source.adapter.extractMetadata(fileURL: source.url)
+                    let summary: SessionSummary
+                    if let plan {
+                        do {
+                            summary = try plan.extractMetadata()
+                        } catch is SessionIndexReadDeferred {
+                            // The bounded head could not hold the metadata
+                            // window (a Codex guardian rollout carries its
+                            // parent's history in its second record). Only a
+                            // full pass would revisit it, and hosts rarely
+                            // run one, so read it whole now if the remaining
+                            // budget can pay for the entire source.
+                            guard let budget, let extra = wholeHeadBytes,
+                                  extra <= budget.maxFileBytes,
+                                  source.canRead()
+                            else { throw SessionIndexReadDeferred() }
+                            guard extra <= budget.maxBytes - bytesUsed - result.bytes else {
+                                // Like a plan that does not fit: the next
+                                // batch starts at this source — but only when
+                                // a fresh batch could pay for both reads, or
+                                // it would stall on it.
+                                if planBytes + extra <= budget.maxBytes { throw WholeHeadNeedsFreshBatch() }
+                                throw SessionIndexReadDeferred()
+                            }
+                            result.bytes += extra
+                            readWholeHead = true
+                            summary = try source.adapter.extractMetadata(fileURL: source.url)
+                        }
+                    } else {
+                        summary = try source.adapter.extractMetadata(fileURL: source.url)
+                    }
                     let excerpts: [SessionIndexStore.MessageExcerpt]?
                     if indexBodies {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
@@ -622,7 +678,7 @@ public actor SessionIndexService {
                         provider: source.adapter.provider, mtimeNanos: before.mtimeNanos,
                         size: before.size, excerpts: excerpts
                     )
-                    entry.requiresFullRefresh = plan?.requiresFullRefresh == true
+                    entry.requiresFullRefresh = plan?.requiresFullRefresh == true && !readWholeHead
                     entry.clearsPartial = cursors[source.hash]?.requiresFullRefresh == true
                     return entry
                 }
@@ -635,6 +691,13 @@ public actor SessionIndexService {
                 }
             } catch is SessionIndexReadDeferred {
                 result.deferred += 1
+            } catch is WholeHeadNeedsFreshBatch {
+                // Not advanced: the read stays charged, the candidate stays
+                // at the cursor.
+                result.checked -= 1
+                result.changed -= 1
+                result.budgetExhausted = true
+                break
             } catch {
                 KitLog.warn(
                     "Session index: skipped \(source.adapter.provider.rawValue) file "

@@ -62,6 +62,39 @@ final class JSONLHeadTailTests: XCTestCase {
         XCTAssertEqual(text(JSONLHeadTail.headLines(url: small, count: 5, maxBytes: 1 << 20)).count, 2)
     }
 
+    /// The guaranteed lines are read however long they run; after them the
+    /// soft budget ends the head at the last line that finished inside it.
+    func testSoftHeadBudgetAppliesOnlyPastTheGuaranteedLines() throws {
+        let huge = "{\"blob\":\"" + String(repeating: "x", count: 200_000) + "\"}"
+        let url = try write(["{\"i\":0}", huge, "{\"i\":2}", "{\"i\":3}"])
+
+        let guaranteed = JSONLHeadTail.headLines(url: url, count: 4, guaranteedCount: 2, softMaxBytes: 32 * 1024)
+        XCTAssertEqual(guaranteed.count, 2)
+        XCTAssertEqual(guaranteed.last?.count, huge.utf8.count)
+
+        let roomy = JSONLHeadTail.headLines(url: url, count: 4, guaranteedCount: 1, softMaxBytes: 1 << 20)
+        XCTAssertEqual(text(roomy).suffix(2), ["{\"i\":2}", "{\"i\":3}"])
+
+        let small = try write(["{\"i\":0}", "{\"i\":1}", "{\"i\":2}"], name: "small-soft.jsonl")
+        XCTAssertEqual(text(JSONLHeadTail.headLines(url: small, count: 5, guaranteedCount: 1, softMaxBytes: 12)),
+                       ["{\"i\":0}"])
+    }
+
+    /// A resumed head read continues after the last line it returned,
+    /// without reading the start of the file again.
+    func testAHeadReaderResumesWhereItStopped() throws {
+        let url = try write((0..<6).map { "{\"i\":\($0)}" })
+        let reader = try XCTUnwrap(JSONLHeadReader(url: url))
+        defer { reader.close() }
+        XCTAssertEqual(text(reader.lines(count: 2)), ["{\"i\":0}", "{\"i\":1}"])
+        let afterFirst = reader.bytesRead
+        XCTAssertEqual(text(reader.lines(count: 3)), ["{\"i\":2}", "{\"i\":3}", "{\"i\":4}"])
+        XCTAssertEqual(text(reader.lines(count: 5)), ["{\"i\":5}"])
+        XCTAssertEqual(reader.bytesRead, afterFirst, "a small file arrives in the first chunk")
+        XCTAssertEqual(reader.bytesRead, Int(JSONLHeadTail.fileSize(url)))
+        XCTAssertTrue(reader.lines(count: 1).isEmpty)
+    }
+
     func testLargeFileTailSeeksAndDropsThePartialFirstLine() throws {
         // ~100 KB: well past the 16 KB whole-read threshold, so the tail
         // window opens in the middle of a line.

@@ -6,6 +6,72 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-22
+
+The `0.16.0` tag was pushed onto the 0.15.0 commit by mistake and never
+released; this is the first release of these changes.
+
+Session lists get cleaner and better titled. Claude Code workflow journals
+stop showing up as sessions, Codex threads pick up the names Codex gives
+them while the host runs, and untitled Codex rollouts find their first
+prompt. Bounded index passes also stop leaving large-headed Codex rollouts
+for a full pass. Additions only: a defaulted `revalidationInterval` on
+`CodexTitleHydrator`'s `init`, `JSONLHeadTail.headLines(url:count:guaranteedCount:softMaxBytes:)`,
+and a `session_index_meta` key, `codex_title_backfill`, that readers may
+ignore.
+
+### Fixed
+
+- **Claude Code workflow journals are no longer sessions.** Discovery
+  skipped only `agent-*.jsonl` below a session's `subagents/` directory, so
+  each workflow run's `subagents/workflows/wf_<run>/journal.jsonl` (run
+  events, no conversation) was indexed as a session — named `journal`, or
+  under its parent's id so one id pointed at two files. Nothing below
+  `<session id>/subagents/` is discovered now, and the next completed
+  refresh prunes the rows an earlier build wrote, although the journals
+  are still on disk.
+- **Codex titles follow Codex's own index.** `CodexTitleHydrator` loaded
+  `session_index.jsonl` and the state database once per process and never
+  again (`invalidate()` had no caller), so every thread named after the
+  host started kept no title. The merge now re-stats both sources (the
+  database with its `-wal`) at most once per `revalidationInterval`
+  (default 5 s, a new defaulted `init` parameter) and reloads only when one
+  moved.
+  A reload adds to what the process already loaded, so a source that
+  cannot be read for a moment (Codex holding the database) no longer
+  drops titles until that source next moves.
+- **Codex fallback titles look past the rollout preamble.** A current
+  rollout writes `session_meta`, settings, developer, world-state and
+  turn-context records first, and the first user message lands around line
+  13 — past the ten-line head the title fallback searched. The header,
+  timestamps and model still come from those ten lines; the prompt search
+  goes on to 40 lines, inside the caller's `headByteLimit` or, without one,
+  512 KiB, and keeps `HumanPromptText`'s filtering. It reads past the ten
+  lines only when they hold no prompt, continuing from where they ended, so a
+  rollout whose prompt is already there costs no more than before. The Rust
+  lane's `discover_codex` does the same: ten head records, and only without a
+  title on to 40 (inside its existing 1 MiB bound).
+- **Untitled Codex rows are re-read once.** Rows an earlier build indexed
+  without a title rarely see their rollout change again, so the first
+  refresh after upgrading clears their cursors (recorded under the
+  `codex_title_backfill` key in `session_index_meta`, which readers may
+  ignore) and the following passes re-read them within their usual budgets.
+- **Bounded passes no longer starve Codex rollouts with a large head.** A
+  guardian rollout that Codex Desktop forks with its parent's history
+  (`subagent_history_start_ordinal`) carries that history as its second
+  record, often larger than a host's metadata head budget. The Codex
+  adapter defers such a bounded read, and only a full pass revisited a
+  deferred source — so in a host that runs bounded passes and full passes
+  only on request, these rollouts never reached the index. When a read
+  plan's metadata throws `SessionIndexReadDeferred`, a bounded pass now
+  reads the metadata with the adapter's unbounded `extractMetadata(fileURL:)`
+  if the remaining budget covers the plain source's whole size (charged
+  against `maxBytes`, capped by `maxFileBytes`). When only the rest of the
+  batch's budget falls short, the batch ends there, as it does for a plan
+  that does not fit, and the next batch (`nextCandidateOffset`) starts at that
+  source; when not even a fresh batch could pay for both reads, it defers as
+  before.
+
 ## [0.15.0] - 2026-12-13
 
 The stdio bridge outlives its socket connection. A host that links this

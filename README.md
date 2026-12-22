@@ -17,12 +17,12 @@ compressed `.jsonl.zst` rollouts read like plain ones.
 
 ```swift
 // Swift — macOS 26, Swift 6.2
-.package(url: "https://github.com/AstroQore/agent-session-kit", exact: "0.7.0")
+.package(url: "https://github.com/AstroQore/agent-session-kit", exact: "0.16.1")
 ```
 
 ```toml
 # Rust — macOS, Linux, Windows
-agent-session-core = { git = "https://github.com/AstroQore/agent-session-kit", tag = "0.7.0" }
+agent-session-core = { git = "https://github.com/AstroQore/agent-session-kit", tag = "0.16.1" }
 ```
 
 `exact:` while the package is `0.x` — see
@@ -676,7 +676,7 @@ package is `0.x`, a **minor** bump carries anything a caller could trip over
 storage key) and a **patch** carries fixes and internals only. Pin `exact:`.
 
 ```swift
-.package(url: "https://github.com/AstroQore/agent-session-kit", exact: "0.7.0")
+.package(url: "https://github.com/AstroQore/agent-session-kit", exact: "0.16.1")
 ```
 
 Every build knows which version it is:

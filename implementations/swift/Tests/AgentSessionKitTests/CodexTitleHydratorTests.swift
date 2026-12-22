@@ -118,6 +118,102 @@ final class CodexTitleHydratorTests: XCTestCase {
         XCTAssertNil(CodexTitleHydrator(homeDirectory: home.path).thread(for: sessionID))
     }
 
+    // MARK: - Following the sources
+
+    /// Codex names a thread after its first turn, usually long after a host
+    /// built its adapters. The merge must not stay frozen at the first load.
+    func testAThreadNamedAfterTheFirstLoadIsPickedUp() throws {
+        let other = "019c2215-0f3c-7f72-89e3-000000000001"
+        try writeSessionIndex([
+            "{\"id\":\"\(other)\",\"thread_name\":\"Earlier thread\"}"
+        ])
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: other)?.title, "Earlier thread")
+        XCTAssertNil(hydrator.thread(for: sessionID))
+
+        try writeSessionIndex([
+            "{\"id\":\"\(other)\",\"thread_name\":\"Earlier thread\"}",
+            "{\"id\":\"\(sessionID)\",\"thread_name\":\"Named later\"}"
+        ])
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Named later")
+    }
+
+    func testAStateDatabaseThatAppearsLaterIsPickedUp() throws {
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertNil(hydrator.thread(for: sessionID))
+        try CodexStateFixture.write(
+            at: home.appendingPathComponent(".codex/sqlite/state_5.sqlite"),
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+    }
+
+    /// A reload that cannot read a source keeps the titles already loaded.
+    func testAFailedReloadKeepsTheTitlesAlreadyLoaded() throws {
+        let database = home.appendingPathComponent(".codex/sqlite/state_5.sqlite")
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+        // The database becomes unreadable: its signature moves, the read fails.
+        try Data("not a database, and longer than before".utf8).write(to: database)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+    }
+
+    /// The database outranks the side index, and keeps doing so through a
+    /// reload that cannot read it; once it reads again, its new title wins.
+    func testAFailedDatabaseReadKeepsItsPrecedenceAndIsRetried() throws {
+        let database = home.appendingPathComponent(".codex/sqlite/state_5.sqlite")
+        try writeSessionIndex(["{\"id\":\"\(sessionID)\",\"thread_name\":\"Older side-index name\"}"])
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+
+        try Data("not a database, and longer than before".utf8).write(to: database)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+
+        // Readable again with the same size and time would not move the
+        // signature; the failed read must be retried anyway.
+        try FileManager.default.removeItem(at: database)
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Renamed in the database", cwd: "/Users/example/proj")]
+        )
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Renamed in the database")
+    }
+
+    /// A database that is gone is no longer a source: the side index's
+    /// name for the thread shows again.
+    func testARemovedDatabaseStopsOutrankingTheSideIndex() throws {
+        let database = home.appendingPathComponent(".codex/sqlite/state_5.sqlite")
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+        try FileManager.default.removeItem(at: database)
+        try writeSessionIndex(["{\"id\":\"\(sessionID)\",\"thread_name\":\"Side-index name\"}"])
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Side-index name")
+    }
+
+    /// Inside the interval a lookup is served from memory: no source is
+    /// re-read per call, however many sessions an index pass hydrates.
+    func testLookupsInsideTheIntervalAreServedFromTheCache() throws {
+        try writeSessionIndex(["{\"id\":\"\(sessionID)\",\"thread_name\":\"First name\"}"])
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 3_600)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "First name")
+        try writeSessionIndex(["{\"id\":\"\(sessionID)\",\"thread_name\":\"Renamed\"}"])
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "First name")
+        hydrator.invalidate()
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Renamed")
+    }
+
     // MARK: - state_<N>.sqlite
 
     func testStateDatabaseTitleAndCwd() throws {
