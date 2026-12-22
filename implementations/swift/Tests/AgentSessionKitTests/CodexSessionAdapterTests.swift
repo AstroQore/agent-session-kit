@@ -116,6 +116,8 @@ final class CodexSessionAdapterTests: XCTestCase {
         XCTAssertEqual(summary.messageCount, rolloutLines.count)
     }
 
+    /// A bounded pass whose budget cannot pay for the whole source still
+    /// defers rather than overwrite a complete row with a partial header.
     func testBoundedMetadataDefersInsteadOfOverwritingACompleteHeader() async throws {
         let instructions = String(repeating: "x", count: 300 * 1024)
         let header = autoReviewMetaLine(parentSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
@@ -136,7 +138,8 @@ final class CodexSessionAdapterTests: XCTestCase {
 
         _ = try writeRollout(lines: lines + [userMessageLine("Append after a large header", timestamp: "2026-02-03T06:00:00.000Z")])
         let locator = URL(fileURLWithPath: original.sourcePath)
-        let result = await service.refreshIndexCandidates([.init(provider: .codex, url: locator)], budget: Self.budget)
+        let tight = SessionIndexRefreshBudget(maxFiles: 2, maxBytes: 600 * 1024, maxFileBytes: 600 * 1024)
+        let result = await service.refreshIndexCandidates([.init(provider: .codex, url: locator)], budget: tight)
         XCTAssertEqual(result.deferred, 1)
         XCTAssertEqual(result.written, 0)
         XCTAssertEqual(result.parsed, 0)
@@ -148,6 +151,58 @@ final class CodexSessionAdapterTests: XCTestCase {
         let updated = try await store.allSummaries()
         XCTAssertEqual(updated.first?.lastActiveAt, ISO8601DateFormatter.kitTest.date(from: "2026-02-03T06:00:00.000Z"))
         XCTAssertEqual(updated.first?.providerVariant, original.providerVariant)
+    }
+
+    /// A guardian rollout Codex Desktop forks with its parent's history
+    /// carries that history as its second record, often past a host's
+    /// head budget. Bounded passes used to defer it every time, and since
+    /// only a full pass revisits deferred sources, it never reached the
+    /// index. Now a bounded pass reads such a head whole when the budget
+    /// can pay for the entire source.
+    func testABoundedPassIndexesARolloutWhoseHeadOutgrowsTheHeadBudget() async throws {
+        let history = """
+        {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
+        {"message":"\(String(repeating: "h", count: 300 * 1024))"}}
+        """
+        let lines = [
+            autoReviewMetaLine(parentSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            history,
+            turnContextLine(model: "fixture-model"),
+            userMessageLine("Review the pending change")
+        ]
+        try writeRollout(lines: lines)
+        let (service, store) = try makeIndex()
+
+        let result = await service.refreshIndexBatch(budget: Self.budget)
+        XCTAssertEqual(result.deferred, 0)
+        XCTAssertEqual(result.written, 1)
+        let rows = try await store.allSummaries()
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.sessionID, sessionID)
+        XCTAssertEqual(row.providerVariant, "auto-review:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        XCTAssertEqual(row.model, "fixture-model")
+        XCTAssertEqual(row.title, "Review the pending change")
+
+        // The whole-head read is complete metadata: a full pass has nothing
+        // left to revisit.
+        let full = await service.refreshIndexFully()
+        XCTAssertEqual(full.written, 0)
+    }
+
+    func testAnOversizedHeadStillDefersWhenTheSourceExceedsThePerFileBudget() async throws {
+        let history = """
+        {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
+        {"message":"\(String(repeating: "h", count: 700 * 1024))"}}
+        """
+        try writeRollout(lines: [metaLine(), history, userMessageLine("Too large for this budget")])
+        let (service, store) = try makeIndex()
+
+        let small = SessionIndexRefreshBudget(maxFiles: 2, maxBytes: 16 * 1024 * 1024, maxFileBytes: 600 * 1024)
+        let result = await service.refreshIndexBatch(budget: small)
+        XCTAssertEqual(result.deferred, 1)
+        XCTAssertEqual(result.written, 0)
+        let rows = try await store.allSummaries()
+        XCTAssertTrue(rows.isEmpty)
     }
 
     // MARK: - Fallback title window

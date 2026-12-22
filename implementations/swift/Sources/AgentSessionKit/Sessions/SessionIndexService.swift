@@ -49,6 +49,11 @@ public struct SessionIndexReadPlan: Sendable {
 }
 
 /// A bounded metadata window could not safely reproduce the session's metadata.
+///
+/// Thrown from a read plan's metadata closure, a bounded pass retries a plain
+/// (uncompressed) source with the adapter's own `extractMetadata(fileURL:)`
+/// when the remaining budget covers the source's whole size; otherwise the
+/// source counts as deferred and a full pass revisits it.
 public struct SessionIndexReadDeferred: Error, Sendable {
     public init() {}
 }
@@ -573,6 +578,9 @@ public actor SessionIndexService {
                 continue
             }
             let plan: SessionIndexReadPlan?
+            // What reading the metadata without the plan's head bound would
+            // add, for a plain file whose bounded read is deferred.
+            var wholeHeadBytes: Int64?
             if let budget {
                 let sourceBytes = sourceSize(for: source)
                 plan = sourceBytes.flatMap {
@@ -595,6 +603,7 @@ public actor SessionIndexService {
                     break
                 }
                 result.bytes += bytes
+                if plan != nil { wholeHeadBytes = fallbackBytes }
             } else {
                 plan = nil
             }
@@ -607,9 +616,31 @@ public actor SessionIndexService {
                     report(result.checked)
                     continue
                 }
+                var readWholeHead = false
                 let entry = try autoreleasepool {
-                    let summary = try plan?.extractMetadata()
-                        ?? source.adapter.extractMetadata(fileURL: source.url)
+                    let summary: SessionSummary
+                    if let plan {
+                        do {
+                            summary = try plan.extractMetadata()
+                        } catch is SessionIndexReadDeferred {
+                            // The bounded head could not hold the metadata
+                            // window (a Codex guardian rollout carries its
+                            // parent's history in its second record). Only a
+                            // full pass would revisit it, and hosts rarely
+                            // run one, so read it whole now if the remaining
+                            // budget can pay for the entire source.
+                            guard let budget, let extra = wholeHeadBytes,
+                                  extra <= budget.maxFileBytes,
+                                  extra <= budget.maxBytes - bytesUsed - result.bytes,
+                                  source.canRead()
+                            else { throw SessionIndexReadDeferred() }
+                            result.bytes += extra
+                            readWholeHead = true
+                            summary = try source.adapter.extractMetadata(fileURL: source.url)
+                        }
+                    } else {
+                        summary = try source.adapter.extractMetadata(fileURL: source.url)
+                    }
                     let excerpts: [SessionIndexStore.MessageExcerpt]?
                     if indexBodies {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
@@ -632,7 +663,7 @@ public actor SessionIndexService {
                         provider: source.adapter.provider, mtimeNanos: before.mtimeNanos,
                         size: before.size, excerpts: excerpts
                     )
-                    entry.requiresFullRefresh = plan?.requiresFullRefresh == true
+                    entry.requiresFullRefresh = plan?.requiresFullRefresh == true && !readWholeHead
                     entry.clearsPartial = cursors[source.hash]?.requiresFullRefresh == true
                     return entry
                 }

@@ -37,6 +37,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refresh after upgrading clears their cursors (recorded under the
   `codex_title_backfill` key in `session_index_meta`, which readers may
   ignore) and the following passes re-read them within their usual budgets.
+- **Bounded passes no longer starve Codex rollouts with a large head.** A
+  guardian rollout that Codex Desktop forks with its parent's history
+  (`subagent_history_start_ordinal`) carries that history as its second
+  record, often larger than a host's metadata head budget. The Codex
+  adapter defers such a bounded read, and only a full pass revisited a
+  deferred source — so in a host that runs bounded passes and full passes
+  only on request, these rollouts never reached the index. When a read
+  plan's metadata throws `SessionIndexReadDeferred`, a bounded pass now
+  reads the metadata with the adapter's unbounded `extractMetadata(fileURL:)`
+  if the remaining budget covers the plain source's whole size (charged
+  against `maxBytes`, capped by `maxFileBytes`); otherwise it defers as
+  before.
 
 ## [0.15.0] - 2026-12-13
 
