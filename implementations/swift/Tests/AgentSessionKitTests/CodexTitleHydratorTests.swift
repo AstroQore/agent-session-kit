@@ -187,6 +187,21 @@ final class CodexTitleHydratorTests: XCTestCase {
         XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Renamed in the database")
     }
 
+    /// A database that is gone is no longer a source: the side index's
+    /// name for the thread shows again.
+    func testARemovedDatabaseStopsOutrankingTheSideIndex() throws {
+        let database = home.appendingPathComponent(".codex/sqlite/state_5.sqlite")
+        try CodexStateFixture.write(
+            at: database,
+            threads: [(id: sessionID, title: "Database title", cwd: "/Users/example/proj")]
+        )
+        let hydrator = CodexTitleHydrator(homeDirectory: home.path, revalidationInterval: 0)
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Database title")
+        try FileManager.default.removeItem(at: database)
+        try writeSessionIndex(["{\"id\":\"\(sessionID)\",\"thread_name\":\"Side-index name\"}"])
+        XCTAssertEqual(hydrator.thread(for: sessionID)?.title, "Side-index name")
+    }
+
     /// Inside the interval a lookup is served from memory: no source is
     /// re-read per call, however many sessions an index pass hydrates.
     func testLookupsInsideTheIntervalAreServedFromTheCache() throws {

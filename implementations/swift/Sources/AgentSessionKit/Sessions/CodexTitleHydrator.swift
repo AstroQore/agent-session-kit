@@ -83,6 +83,8 @@ public final class CodexTitleHydrator: @unchecked Sendable {
         let read = signature.stateDatabase.flatMap(Self.readStateThreads(at:))
         let databaseFailed = signature.stateDatabase != nil && read == nil
         if let read { stateRows = read }
+        // No database is not a failed read: it is no longer a source.
+        if signature.stateDatabase == nil { stateRows = [] }
         let loaded = Self.merge(
             sessionIndex: Self.sessionIndexThreads(homeDirectory: homeDirectory),
             state: stateRows
