@@ -49,7 +49,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   plan's metadata throws `SessionIndexReadDeferred`, a bounded pass now
   reads the metadata with the adapter's unbounded `extractMetadata(fileURL:)`
   if the remaining budget covers the plain source's whole size (charged
-  against `maxBytes`, capped by `maxFileBytes`); otherwise it defers as
+  against `maxBytes`, capped by `maxFileBytes`). When only the rest of the
+  batch's budget falls short, the batch ends there, as it does for a plan
+  that does not fit, and the next batch (`nextCandidateOffset`) starts at that
+  source; when not even a fresh batch could pay for both reads, it defers as
   before.
 
 ## [0.15.0] - 2026-12-13

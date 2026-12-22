@@ -189,6 +189,45 @@ final class CodexSessionAdapterTests: XCTestCase {
         XCTAssertEqual(full.written, 0)
     }
 
+    /// A whole-source retry that fits a batch's budget, just not what is
+    /// left of this batch, ends the batch there — like a plan that does not
+    /// fit — so the next batch starts at that rollout instead of deferring it
+    /// to a full pass.
+    func testAWholeHeadRetryThatOutrunsThisBatchResumesInTheNext() async throws {
+        let otherID = "11111111-2222-3333-4444-555555555555"
+        let first = try writeRollout(
+            lines: [metaLine(id: otherID), userMessageLine("Spend the batch")], fileID: otherID
+        )
+        let history = """
+        {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
+        {"message":"\(String(repeating: "h", count: 300 * 1024))"}}
+        """
+        let second = try writeRollout(lines: [
+            autoReviewMetaLine(parentSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            history,
+            userMessageLine("Review the pending change")
+        ])
+        let candidates = [first, second].map { SessionIndexCandidate(provider: .codex, url: $0) }
+        let (service, store) = try makeIndex()
+        // Two 512 KiB plans fit; the second rollout's whole-source retry
+        // (~300 KiB) does not fit what is left, but would fit a fresh batch.
+        let budget = SessionIndexRefreshBudget(maxFiles: 4, maxBytes: 1200 * 1024, maxFileBytes: 1024 * 1024)
+
+        let batch = await service.refreshIndexCandidates(candidates, budget: budget)
+        XCTAssertEqual(batch.deferred, 0)
+        XCTAssertEqual(batch.written, 1)
+        XCTAssertEqual(batch.checked, 1)
+        XCTAssertEqual(batch.nextCandidateOffset, 1)
+        XCTAssertTrue(batch.hasMore)
+
+        let next = await service.refreshIndexCandidates(candidates, budget: budget, offset: batch.nextCandidateOffset)
+        XCTAssertEqual(next.deferred, 0)
+        XCTAssertEqual(next.written, 1)
+        XCTAssertFalse(next.hasMore)
+        let titles = try await store.allSummaries().compactMap(\.title).sorted()
+        XCTAssertEqual(titles, ["Review the pending change", "Spend the batch"])
+    }
+
     func testAnOversizedHeadStillDefersWhenTheSourceExceedsThePerFileBudget() async throws {
         let history = """
         {"timestamp":"2026-02-03T05:58:51.500Z","type":"compacted","payload":\
