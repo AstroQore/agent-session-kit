@@ -117,6 +117,7 @@ public actor SessionIndexService {
     private let homeDirectory: String
     private let store: SessionIndexStore
     private let registry: SessionProviderRegistry
+    private let hostScanLimits: GrokHostSessionReader.ScanLimits
     private let bodyIndexing: @Sendable () -> Bool
 
     private struct Source: Sendable {
@@ -192,15 +193,39 @@ public actor SessionIndexService {
             if let hostContext {
                 switch store {
                 case .cli:
-                    body = hostContext.cliTranscripts.url(forMetadata: url)
+                    body = hostContext.cliTranscripts.lookup(forMetadata: url).readableURL
                 case .desktop:
-                    body = hostContext.desktopTranscripts.url(forMetadata: url)
+                    body = hostContext.desktopTranscripts.lookup(forMetadata: url).readableURL
                         ?? hostContext.desktopFallbackLegacy[url.path]
                 }
             } else {
                 body = adapter.transcriptFileURL(for: url)
             }
             return GrokHostSessionReader.sourceSize(metadata: url, body: body)
+        }
+
+        var isHostBodyUnknown: Bool {
+            guard let hostContext, let store = GrokHostSessionReader.store(of: url) else {
+                return false
+            }
+            switch store {
+            case .cli:
+                return hostContext.cliTranscripts.lookup(forMetadata: url) == .unknown
+            case .desktop:
+                return hostContext.desktopTranscripts.lookup(forMetadata: url) == .unknown
+            }
+        }
+
+        var isHostBodyScanIncomplete: Bool {
+            guard let hostContext, let store = GrokHostSessionReader.store(of: url) else {
+                return false
+            }
+            switch store {
+            case .cli:
+                return hostContext.cliTranscripts.lookup(forMetadata: url).isScanIncomplete
+            case .desktop:
+                return hostContext.desktopTranscripts.lookup(forMetadata: url).isScanIncomplete
+            }
         }
 
         func canRead() -> Bool {
@@ -262,9 +287,26 @@ public actor SessionIndexService {
         registry: SessionProviderRegistry,
         bodyIndexing: @escaping @Sendable () -> Bool
     ) {
+        self.init(
+            homeDirectory: homeDirectory,
+            store: store,
+            registry: registry,
+            hostScanLimits: .default,
+            bodyIndexing: bodyIndexing
+        )
+    }
+
+    init(
+        homeDirectory: String = RealHomeDirectory.path,
+        store: SessionIndexStore,
+        registry: SessionProviderRegistry,
+        hostScanLimits: GrokHostSessionReader.ScanLimits,
+        bodyIndexing: @escaping @Sendable () -> Bool
+    ) {
         self.homeDirectory = homeDirectory
         self.store = store
         self.registry = registry
+        self.hostScanLimits = hostScanLimits
         self.bodyIndexing = bodyIndexing
     }
 
@@ -374,6 +416,7 @@ public actor SessionIndexService {
             let end = start + min(candidates.count - start, limits.maxChecked)
             let registry = registry
             let home = homeDirectory
+            let limitsForHost = hostScanLimits
             let (sources, discoveryTruncated) = await Self.offActor { () -> ([Source?], Bool) in
                 let slice = candidates[start..<end]
                 let homeURL = URL(fileURLWithPath: home)
@@ -387,14 +430,25 @@ public actor SessionIndexService {
                     return candidate.url
                 }
                 let cliTranscripts = hasCLIHost
-                    ? GrokHostSessionReader.buildTranscriptMap(home: homeURL, store: .cli)
+                    ? GrokHostSessionReader.buildTranscriptMap(
+                        home: homeURL, store: .cli,
+                        maxProjects: limitsForHost.maxProjects,
+                        maxSessions: limitsForHost.maxSessions
+                    )
                     : .empty
                 let desktopTranscripts = !desktopHostURLs.isEmpty
-                    ? GrokHostSessionReader.buildTranscriptMap(home: homeURL, store: .desktop)
+                    ? GrokHostSessionReader.buildTranscriptMap(
+                        home: homeURL, store: .desktop,
+                        maxProjects: limitsForHost.maxProjects,
+                        maxSessions: limitsForHost.maxSessions
+                    )
                     : .empty
                 let desktopFallback = !desktopHostURLs.isEmpty
                     ? CursorSessionAdapter.buildDesktopFallbackMap(
-                        for: desktopHostURLs, home: homeURL, transcriptMap: desktopTranscripts
+                        for: desktopHostURLs,
+                        home: homeURL,
+                        transcriptMap: desktopTranscripts,
+                        maxProjects: limitsForHost.maxProjects
                     )
                     : [:]
                 let truncated = cliTranscripts.truncated || desktopTranscripts.truncated
@@ -442,9 +496,10 @@ public actor SessionIndexService {
         if round == nil {
             let registry = registry
             let home = homeDirectory
+            let limitsForHost = hostScanLimits
             let discovered = await Self.offActor {
                 Self.discover(
-                    registry: registry, home: home, newestFirst: budget != nil
+                    registry: registry, home: home, newestFirst: budget != nil, hostScanLimits: limitsForHost
                 )
             }
             guard !Task.isCancelled else {
@@ -567,16 +622,27 @@ public actor SessionIndexService {
     // MARK: - Bounded rebuild batches
 
     private static func discover(
-        registry: SessionProviderRegistry, home: String, newestFirst: Bool
+        registry: SessionProviderRegistry,
+        home: String,
+        newestFirst: Bool,
+        hostScanLimits: GrokHostSessionReader.ScanLimits = .default
     ) -> (sources: [Source?], desktopMigrationReplacements: [[String]: URL], discoveryTruncated: Bool) {
         let homeURL = URL(fileURLWithPath: home)
         let hasGrok = registry.adapters.contains { $0 is GrokSessionAdapter }
         let hasCursor = registry.adapters.contains { $0 is CursorSessionAdapter }
         let cliTranscripts = hasGrok
-            ? GrokHostSessionReader.buildTranscriptMap(home: homeURL, store: .cli)
+            ? GrokHostSessionReader.buildTranscriptMap(
+                home: homeURL, store: .cli,
+                maxProjects: hostScanLimits.maxProjects,
+                maxSessions: hostScanLimits.maxSessions
+            )
             : .empty
         let desktopTranscripts = hasCursor
-            ? GrokHostSessionReader.buildTranscriptMap(home: homeURL, store: .desktop)
+            ? GrokHostSessionReader.buildTranscriptMap(
+                home: homeURL, store: .desktop,
+                maxProjects: hostScanLimits.maxProjects,
+                maxSessions: hostScanLimits.maxSessions
+            )
             : .empty
 
         var desktopFallbackLegacy: [String: URL] = [:]
@@ -592,10 +658,21 @@ public actor SessionIndexService {
             if let cursor = adapter as? CursorSessionAdapter {
                 let discovered = cursor.discoverSessionFiles(
                     homeDirectory: home,
-                    transcriptMap: desktopTranscripts
+                    transcriptMap: desktopTranscripts,
+                    maxProjects: hostScanLimits.maxProjects,
+                    maxSessions: hostScanLimits.maxSessions
                 )
                 desktopFallbackLegacy = discovered.fallbackLegacy
                 desktopMigrationReplacements = discovered.migrationReplacements
+                if discovered.truncated { discoveryTruncated = true }
+                discoveredByIndex.append(discovered.files)
+            } else if let grok = adapter as? GrokSessionAdapter {
+                let discovered = grok.discoverSessionFilesWithStatus(
+                    homeDirectory: home,
+                    transcriptMap: cliTranscripts,
+                    maxProjects: hostScanLimits.maxProjects,
+                    maxSessions: hostScanLimits.maxSessions
+                )
                 if discovered.truncated { discoveryTruncated = true }
                 discoveredByIndex.append(discovered.files)
             } else {
@@ -749,6 +826,7 @@ public actor SessionIndexService {
 
             guard let source,
                   source.canRead(),
+                  !(source.isHostBodyUnknown && cursors[source.hash] != nil),
                   let before = source.changeFingerprint(),
                   !cursors[source.hash].matches(before, acceptingPartial: budget != nil) else {
                 result.checked += 1
@@ -830,7 +908,7 @@ public actor SessionIndexService {
                     }
                     var transcriptTruncated = false
                     let excerpts: [SessionIndexStore.MessageExcerpt]?
-                    if indexBodies {
+                    if indexBodies, !source.isHostBodyUnknown {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
                         result.parsed += 1
                         do {
@@ -852,7 +930,9 @@ public actor SessionIndexService {
                         provider: source.adapter.provider, mtimeNanos: before.mtimeNanos,
                         size: before.size, excerpts: excerpts
                     )
-                    entry.requiresFullRefresh = (plan?.requiresFullRefresh == true && !readWholeHead) || transcriptTruncated
+                    entry.requiresFullRefresh = (plan?.requiresFullRefresh == true && !readWholeHead)
+                        || transcriptTruncated
+                        || source.isHostBodyScanIncomplete
                     entry.clearsPartial = cursors[source.hash]?.requiresFullRefresh == true
                     return entry
                 }

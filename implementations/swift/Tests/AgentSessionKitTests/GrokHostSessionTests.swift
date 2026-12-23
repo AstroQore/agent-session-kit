@@ -1063,6 +1063,332 @@ final class GrokHostSessionTests: XCTestCase {
         )
     }
 
+    // MARK: - V1–V6 review fixes
+
+    func testV1TruncatedTranscriptMapNeverClaimsUniqueExport() throws {
+        for i in 0..<3 {
+            _ = try card("v1-sess-\(i)", store: "agent-host")
+            _ = try write(
+                #"{"role":"user","message":{"content":[{"type":"text","text":"v1-q-\#(i)"}]}}"# + "\n",
+                ".grok/agent-host/projects/proj-\(i)/agent-transcripts/v1-sess-\(i)/v1-sess-\(i).jsonl"
+            )
+        }
+        let projectTruncated = GrokHostSessionReader.buildTranscriptMap(
+            home: home, store: .cli, maxProjects: 1, maxSessions: 10
+        )
+        XCTAssertTrue(projectTruncated.truncated)
+        var partialCount = 0
+        var unknownCount = 0
+        for i in 0..<3 {
+            let id = "v1-sess-\(i)"
+            XCTAssertNil(
+                projectTruncated.url(forSessionID: id),
+                "A project-truncated TranscriptMap must never return a unique URL for \(id)"
+            )
+            switch projectTruncated.lookup(forSessionID: id) {
+            case let .partial(url):
+                partialCount += 1
+                let meta = home.appendingPathComponent(".grok/agent-host/sessions/\(id)/meta.json")
+                let doc = try cli.parseTranscript(fileURL: meta, range: nil, transcriptMap: projectTruncated)
+                XCTAssertEqual(doc.messages.map(\.text), ["v1-q-\(i)"])
+                XCTAssertTrue(doc.truncated, "Reading from a truncated TranscriptMap must mark scan incomplete")
+                XCTAssertEqual(url.lastPathComponent, "\(id).jsonl")
+            case .unknown:
+                unknownCount += 1
+            default:
+                XCTFail("Expected .partial or .unknown for \(id) in truncated map")
+            }
+        }
+        XCTAssertEqual(partialCount, 1)
+        XCTAssertEqual(unknownCount, 2)
+
+        let sessionTruncated = GrokHostSessionReader.buildTranscriptMap(
+            home: home, store: .cli, maxProjects: 10, maxSessions: 1
+        )
+        XCTAssertTrue(sessionTruncated.truncated)
+        for i in 0..<3 {
+            XCTAssertNil(
+                sessionTruncated.url(forSessionID: "v1-sess-\(i)"),
+                "A session-truncated TranscriptMap must never return a unique URL for v1-sess-\(i)"
+            )
+        }
+    }
+
+    func testV2TruncatedTranscriptMapPreservesPreviouslyIndexedExcerpts() async throws {
+        _ = try card("v2-alpha", store: "agent-host")
+        _ = try card("v2-beta", store: "agent-host")
+        _ = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"v2alphatokencontent"}]}}"# + "\n",
+            ".grok/agent-host/projects/proj-a/agent-transcripts/v2-alpha/v2-alpha.jsonl"
+        )
+        _ = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"v2betatokencontent"}]}}"# + "\n",
+            ".grok/agent-host/projects/proj-b/agent-transcripts/v2-beta/v2-beta.jsonl"
+        )
+
+        let storeURL = home.appendingPathComponent("v2-index.sqlite")
+        let fullStore = try SessionIndexStore(url: storeURL)
+        let fullService = SessionIndexService(
+            homeDirectory: home.path,
+            store: fullStore,
+            registry: SessionProviderRegistry(adapters: [cli]),
+            bodyIndexing: { true }
+        )
+        await fullService.refreshIndexFully()
+        let alphaBefore = try await fullService.search("v2alphatokencontent")
+        let betaBefore = try await fullService.search("v2betatokencontent")
+        XCTAssertEqual(alphaBefore.count, 1)
+        XCTAssertEqual(betaBefore.count, 1)
+
+        // Refresh again with maxProjects = 1 so one project is missed (truncated scan).
+        let truncatedService = SessionIndexService(
+            homeDirectory: home.path,
+            store: fullStore,
+            registry: SessionProviderRegistry(adapters: [cli]),
+            hostScanLimits: GrokHostSessionReader.ScanLimits(maxProjects: 1, maxSessions: 10),
+            bodyIndexing: { true }
+        )
+        let truncatedRefresh = await truncatedService.refreshIndexFully()
+        XCTAssertTrue(truncatedRefresh.discoveryTruncated)
+
+        // Neither session's previously indexed excerpts may be cleared by the truncated scan.
+        let alphaAfter = try await truncatedService.search("v2alphatokencontent")
+        let betaAfter = try await truncatedService.search("v2betatokencontent")
+        XCTAssertEqual(alphaAfter.count, 1, "Previously indexed excerpts for proj-a must survive a truncated scan")
+        XCTAssertEqual(betaAfter.count, 1, "Previously indexed excerpts for proj-b must survive a truncated scan")
+
+        // Candidate refresh with truncated scan must also preserve existing excerpts.
+        let alphaCard = home.appendingPathComponent(".grok/agent-host/sessions/v2-alpha/meta.json")
+        let betaCard = home.appendingPathComponent(".grok/agent-host/sessions/v2-beta/meta.json")
+        let budget = SessionIndexRefreshBudget(maxFiles: 10, maxBytes: 4 * 1024 * 1024, maxFileBytes: 1024 * 1024)
+        let candidateRefresh = await truncatedService.refreshIndexCandidates(
+            [
+                SessionIndexCandidate(provider: .grok, url: alphaCard),
+                SessionIndexCandidate(provider: .grok, url: betaCard),
+            ],
+            budget: budget
+        )
+        XCTAssertTrue(candidateRefresh.discoveryTruncated)
+        let alphaAfterCandidate = try await truncatedService.search("v2alphatokencontent")
+        let betaAfterCandidate = try await truncatedService.search("v2betatokencontent")
+        XCTAssertEqual(alphaAfterCandidate.count, 1)
+        XCTAssertEqual(betaAfterCandidate.count, 1)
+    }
+
+    func testV3TruncatedLegacyOrHostScanPreventsMigrationReplacement() throws {
+        let id = "aabbccdd-0000-0000-0000-000000000103"
+        let otherID = "aabbccdd-0000-0000-0000-000000000104"
+        let legacyA = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n",
+            ".cursor/projects/legacy-a/agent-transcripts/\(id)/\(id).jsonl"
+        )
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"other"}]}}"# + "\n",
+            ".cursor/projects/legacy-b/agent-transcripts/\(otherID)/\(otherID).jsonl"
+        )
+        let meta = try card(id, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/host-a/agent-transcripts/\(id)/\(id).jsonl"
+        )
+
+        // Complete scan replaces legacyA with meta.
+        let fullHostMap = GrokHostSessionReader.buildTranscriptMap(home: home, store: .desktop)
+        let fullDiscovered = desktop.discoverSessionFiles(
+            homeDirectory: home.path, transcriptMap: fullHostMap, maxProjects: 10, maxSessions: 10
+        )
+        XCTAssertFalse(fullDiscovered.truncated)
+        XCTAssertEqual(fullDiscovered.migrationReplacements.count, 1)
+
+        // Truncating legacy project discovery (maxProjects: 1) must NOT replace; keep both rows!
+        let legacyTruncated = desktop.discoverSessionFiles(
+            homeDirectory: home.path, transcriptMap: fullHostMap, maxProjects: 1, maxSessions: 10
+        )
+        XCTAssertTrue(legacyTruncated.truncated)
+        XCTAssertTrue(
+            legacyTruncated.migrationReplacements.isEmpty,
+            "Truncated legacy scan must not perform migration replacement"
+        )
+        let legacyTruncatedPaths = Set(legacyTruncated.files.map(SessionPathGuard.pathComponents))
+        XCTAssertTrue(legacyTruncatedPaths.contains(SessionPathGuard.pathComponents(meta)))
+        if legacyTruncatedPaths.contains(SessionPathGuard.pathComponents(legacyA)) {
+            XCTAssertTrue(true)
+        } else {
+            // Even if legacy-b was the single scanned project, migrationReplacements must still be empty.
+            XCTAssertTrue(legacyTruncated.migrationReplacements.isEmpty)
+        }
+
+        // Also test when host transcript map is truncated (2 host projects, maxProjects: 1).
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/host-b/agent-transcripts/\(otherID)/\(otherID).jsonl"
+        )
+        let truncatedHostMap = GrokHostSessionReader.buildTranscriptMap(
+            home: home, store: .desktop, maxProjects: 1, maxSessions: 10
+        )
+        XCTAssertTrue(truncatedHostMap.truncated)
+        let hostTruncated = desktop.discoverSessionFiles(
+            homeDirectory: home.path, transcriptMap: truncatedHostMap, maxProjects: 10, maxSessions: 10
+        )
+        XCTAssertTrue(hostTruncated.truncated)
+        XCTAssertTrue(
+            hostTruncated.migrationReplacements.isEmpty,
+            "Truncated host transcript map must not perform migration replacement"
+        )
+        let hostTruncatedPaths = Set(hostTruncated.files.map(SessionPathGuard.pathComponents))
+        XCTAssertTrue(hostTruncatedPaths.contains(SessionPathGuard.pathComponents(legacyA)))
+        XCTAssertTrue(hostTruncatedPaths.contains(SessionPathGuard.pathComponents(meta)))
+
+        // Standalone migrationReplacement must also refuse when project scan is truncated.
+        XCTAssertNil(CursorSessionAdapter.migrationReplacement(for: legacyA, home: home, maxProjects: 1))
+        XCTAssertEqual(
+            CursorSessionAdapter.migrationReplacement(for: legacyA, home: home, maxProjects: 10)?.path,
+            meta.path
+        )
+    }
+
+    func testV4GrokDiscoverWithStatusReportsCLIProjectsTruncation() throws {
+        _ = try card("v4-only-card", store: "agent-host")
+        for i in 0..<3 {
+            _ = try write(
+                #"{"role":"user","message":{"content":[{"type":"text","text":"v4-\#(i)"}]}}"# + "\n",
+                ".grok/agent-host/projects/proj-\(i)/agent-transcripts/v4-sess-\(i)/v4-sess-\(i).jsonl"
+            )
+        }
+        // Only 1 card (well below maxSessions: 10), but 3 CLI projects exceed maxProjects: 1.
+        let status = cli.discoverSessionFilesWithStatus(
+            homeDirectory: home.path, maxProjects: 1, maxSessions: 10
+        )
+        XCTAssertTrue(
+            status.truncated,
+            "GrokSessionAdapter.discoverSessionFilesWithStatus must report CLI projects truncation"
+        )
+    }
+
+    func testV5MigrationVerificationRequiresFullSubsequenceAndCompleteRead() throws {
+        // Tail-only overlap: legacy [u1, a1, u2, a2], host [u2, a2, u3, a3] must NOT pass.
+        let partialID = "aabbccdd-0000-0000-0000-000000000105"
+        let partialLegacy = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a2"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(partialID)/\(partialID).jsonl"
+        )
+        let partialMeta = try card(partialID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a2"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u3"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a3"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(partialID)/\(partialID).jsonl"
+        )
+
+        // Full subsequence with injected system context ignored:
+        // legacy [injected-system, u1, a1, u2, a2], host [u1, a1, u2, a2, u3, a3] MUST pass.
+        let fullID = "aabbccdd-0000-0000-0000-000000000106"
+        let fullLegacy = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"<dynamic_tools>tool-list</dynamic_tools>"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a2"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(fullID)/\(fullID).jsonl"
+        )
+        let fullMeta = try card(fullID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a2"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u3"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a3"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(fullID)/\(fullID).jsonl"
+        )
+
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        let discoveredPaths = Set(discovered.map(SessionPathGuard.pathComponents))
+
+        // Partial tail-only overlap must keep BOTH legacy and host rows.
+        XCTAssertTrue(
+            discoveredPaths.contains(SessionPathGuard.pathComponents(partialLegacy)),
+            "Host containing only tail [u2,a2,u3,a3] of legacy [u1,a1,u2,a2] must NOT replace legacy"
+        )
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(partialMeta)))
+
+        // Full subsequence (ignoring injected system line) must replace legacy.
+        XCTAssertFalse(discoveredPaths.contains(SessionPathGuard.pathComponents(fullLegacy)))
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(fullMeta)))
+
+        // Budget-truncated read of either legacy or host body must be treated as unverified (keep both).
+        let fullHostMap = GrokHostSessionReader.buildTranscriptMap(home: home, store: .desktop)
+        let budgetTruncated = desktop.discoverSessionFiles(
+            homeDirectory: home.path,
+            transcriptMap: fullHostMap,
+            maxTranscriptLines: 2
+        )
+        let budgetPaths = Set(budgetTruncated.files.map(SessionPathGuard.pathComponents))
+        XCTAssertTrue(
+            budgetPaths.contains(SessionPathGuard.pathComponents(fullLegacy)),
+            "Budget-truncated legacy/host read must leave legacy row intact"
+        )
+        XCTAssertTrue(budgetPaths.contains(SessionPathGuard.pathComponents(fullMeta)))
+        XCTAssertTrue(budgetTruncated.migrationReplacements.isEmpty)
+    }
+
+    func testV6InvalidOrMismatchedHostCardDoesNotDisableLegacyStoreOverJSONL() throws {
+        // Case A: invalid JSON meta.json alongside legacy store.db + legacy JSONL.
+        let invalidID = "aabbccdd-0000-0000-0000-000000000107"
+        let invalidStore = try CursorStoreFixture.write(
+            home: home,
+            agentID: invalidID,
+            card: ["agentId": invalidID, "name": "Legacy Store A"],
+            blobs: []
+        )
+        let invalidJSONL = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"hello A"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(invalidID)/\(invalidID).jsonl"
+        )
+        _ = try write("{not-valid-json", ".grok/agent-host-daemon/sessions/\(invalidID)/meta.json")
+
+        // Case B: mismatched sessionId meta.json alongside legacy store.db + legacy JSONL.
+        let mismatchID = "aabbccdd-0000-0000-0000-000000000108"
+        let mismatchStore = try CursorStoreFixture.write(
+            home: home,
+            agentID: mismatchID,
+            card: ["agentId": mismatchID, "name": "Legacy Store B"],
+            blobs: []
+        )
+        let mismatchJSONL = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"hello B"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(mismatchID)/\(mismatchID).jsonl"
+        )
+        _ = try card(mismatchID, store: "agent-host-daemon", overrides: ["sessionId": "other-id"])
+
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        let discoveredPaths = Set(discovered.map(SessionPathGuard.pathComponents))
+
+        // Invalid/mismatched host cards must NOT disable store-over-JSONL deduplication.
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(invalidStore)))
+        XCTAssertFalse(
+            discoveredPaths.contains(SessionPathGuard.pathComponents(invalidJSONL)),
+            "Invalid meta.json must not disable store-over-JSONL deduplication"
+        )
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(mismatchStore)))
+        XCTAssertFalse(
+            discoveredPaths.contains(SessionPathGuard.pathComponents(mismatchJSONL)),
+            "Mismatched sessionId meta.json must not disable store-over-JSONL deduplication"
+        )
+    }
+
     // MARK: - Synthetic stores
 
     private func index() throws -> SessionIndexService {

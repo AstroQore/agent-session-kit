@@ -31,12 +31,33 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     }
 
     public func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
+        discoverSessionFilesWithStatus(
+            homeDirectory: homeDirectory,
+            transcriptMap: nil,
+            maxProjects: GrokHostSessionReader.maxProjects,
+            maxSessions: GrokHostSessionReader.maxSessions
+        )
+    }
+
+    func discoverSessionFilesWithStatus(
+        homeDirectory: String,
+        transcriptMap: GrokHostSessionReader.TranscriptMap? = nil,
+        maxProjects: Int,
+        maxSessions: Int
+    ) -> SessionDiscoveryResult {
         let home = URL(fileURLWithPath: homeDirectory)
         let legacy = legacyRoots(home: home).flatMap { root in
             SessionParsing.collectFiles(under: root) { $0.lastPathComponent == Self.summaryFileName }
         }
-        let host = GrokHostSessionReader.discover(home: home, store: .cli)
-        return SessionDiscoveryResult(files: legacy + host.files, truncated: host.truncated)
+        let host = GrokHostSessionReader.discover(home: home, store: .cli, maxSessions: maxSessions)
+        let transcriptsTruncated = transcriptMap?.truncated
+            ?? GrokHostSessionReader.buildTranscriptMap(
+                home: home, store: .cli, maxProjects: maxProjects, maxSessions: maxSessions
+            ).truncated
+        return SessionDiscoveryResult(
+            files: legacy + host.files,
+            truncated: host.truncated || transcriptsTruncated
+        )
     }
 
     static let summaryFileName = "summary.json"
@@ -59,7 +80,9 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     ) throws -> SessionSummary {
         if GrokHostSessionReader.store(of: fileURL) == .cli {
             return try GrokHostSessionReader.summary(
-                at: fileURL, provider: provider, body: transcriptMap.url(forMetadata: fileURL)
+                at: fileURL,
+                provider: provider,
+                body: transcriptMap.lookup(forMetadata: fileURL).readableURL
             )
         }
         return try extractLegacyMetadata(fileURL: fileURL)
@@ -128,8 +151,17 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     public func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
         if GrokHostSessionReader.store(of: fileURL) == .cli {
             _ = try GrokHostSessionReader.card(at: fileURL)
-            guard let body = GrokHostSessionReader.transcriptURL(for: fileURL) else { return .empty }
-            return try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+            let lookup = GrokHostSessionReader.transcriptLookup(for: fileURL)
+            guard let body = lookup.readableURL else { return .empty }
+            let doc = try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+            if lookup.isScanIncomplete, !doc.truncated {
+                return TranscriptDocument(
+                    messages: doc.messages,
+                    totalMessageCount: doc.totalMessageCount,
+                    truncated: true
+                )
+            }
+            return doc
         }
         return try parseLegacyTranscript(fileURL: fileURL, range: range)
     }
@@ -141,8 +173,17 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     ) throws -> TranscriptDocument {
         if GrokHostSessionReader.store(of: fileURL) == .cli {
             _ = try GrokHostSessionReader.card(at: fileURL)
-            guard let body = transcriptMap.url(forMetadata: fileURL) else { return .empty }
-            return try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+            let lookup = transcriptMap.lookup(forMetadata: fileURL)
+            guard let body = lookup.readableURL else { return .empty }
+            let doc = try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+            if lookup.isScanIncomplete, !doc.truncated {
+                return TranscriptDocument(
+                    messages: doc.messages,
+                    totalMessageCount: doc.totalMessageCount,
+                    truncated: true
+                )
+            }
+            return doc
         }
         return try parseLegacyTranscript(fileURL: fileURL, range: range)
     }
@@ -205,7 +246,8 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     ) -> SessionChangeFingerprint? {
         if GrokHostSessionReader.store(of: fileURL) == .cli {
             return GrokHostSessionReader.fingerprint(
-                metadata: fileURL, body: transcriptMap.url(forMetadata: fileURL)
+                metadata: fileURL,
+                body: transcriptMap.lookup(forMetadata: fileURL).readableURL
             )
         }
         return SessionChangeFingerprint.file(at: fileURL)

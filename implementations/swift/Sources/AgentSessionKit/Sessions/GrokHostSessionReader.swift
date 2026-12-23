@@ -31,6 +31,16 @@ enum GrokHostSessionReader {
         let truncated: Bool
     }
 
+    struct ScanLimits: Sendable {
+        let maxProjects: Int
+        let maxSessions: Int
+
+        static let `default` = ScanLimits(
+            maxProjects: GrokHostSessionReader.maxProjects,
+            maxSessions: GrokHostSessionReader.maxSessions
+        )
+    }
+
     struct BoundedDirectoryList: Sendable {
         let names: [String]
         let truncated: Bool
@@ -39,6 +49,28 @@ enum GrokHostSessionReader {
     /// One-pass mapping from session id to its unique transcript export under
     /// `~/.grok/<store>/projects/*/agent-transcripts/<id>/<id>.jsonl`.
     struct TranscriptMap: Sendable {
+        enum LookupResult: Equatable, Sendable {
+            case unique(URL)
+            case partial(URL)
+            case ambiguous
+            case missing
+            case unknown
+
+            var readableURL: URL? {
+                switch self {
+                case let .unique(url), let .partial(url): return url
+                case .ambiguous, .missing, .unknown: return nil
+                }
+            }
+
+            var isScanIncomplete: Bool {
+                switch self {
+                case .partial, .unknown: return true
+                case .unique, .ambiguous, .missing: return false
+                }
+            }
+        }
+
         fileprivate enum Entry: Sendable {
             case unique(URL)
             case ambiguous
@@ -54,7 +86,12 @@ enum GrokHostSessionReader {
             self.truncated = truncated
         }
 
+        /// Returns the unique transcript export URL only when the scan completed
+        /// without truncation. When `truncated` is true, an unscanned project
+        /// could contain another export for the same session id, so uniqueness
+        /// is unknown and this returns `nil` for every session.
         func url(forSessionID id: String) -> URL? {
+            guard !truncated else { return nil }
             if case let .unique(url) = entries[id] { return url }
             return nil
         }
@@ -63,6 +100,23 @@ enum GrokHostSessionReader {
             guard GrokHostSessionReader.isMetadataFile(metadata) else { return nil }
             let id = metadata.deletingLastPathComponent().lastPathComponent
             return url(forSessionID: id)
+        }
+
+        func lookup(forSessionID id: String) -> LookupResult {
+            switch entries[id] {
+            case let .unique(url):
+                return truncated ? .partial(url) : .unique(url)
+            case .ambiguous:
+                return .ambiguous
+            case nil:
+                return truncated ? .unknown : .missing
+            }
+        }
+
+        func lookup(forMetadata metadata: URL) -> LookupResult {
+            guard GrokHostSessionReader.isMetadataFile(metadata) else { return .missing }
+            let id = metadata.deletingLastPathComponent().lastPathComponent
+            return lookup(forSessionID: id)
         }
     }
 
@@ -255,23 +309,34 @@ enum GrokHostSessionReader {
         )
     }
 
-    static func transcriptURL(for metadata: URL) -> URL? {
-        guard let store = store(of: metadata), isMetadataFile(metadata) else { return nil }
+    static func transcriptLookup(
+        for metadata: URL,
+        maxProjects: Int = maxProjects
+    ) -> TranscriptMap.LookupResult {
+        guard let store = store(of: metadata), isMetadataFile(metadata) else { return .missing }
         let home = SessionPathGuard.ancestor(of: metadata, levels: 5)
         guard let projects = SessionPathGuard.resolve(
             home, [".grok", store.rawValue, "projects"], leaf: .directory
-        ) else { return nil }
+        ) else { return .missing }
         let id = metadata.deletingLastPathComponent().lastPathComponent
+        let projectList = directories(in: projects, limit: maxProjects)
         var match: URL?
-        for project in directories(in: projects, limit: maxProjects).names {
+        for project in projectList.names {
             guard let file = SessionPathGuard.resolve(
                 projects, [project, "agent-transcripts", id, id + ".jsonl"]
             ) else { continue }
             // A duplicate export does not establish which project's log is authoritative.
-            guard match == nil else { return nil }
+            guard match == nil else { return .ambiguous }
             match = file
         }
-        return match
+        if let match {
+            return projectList.truncated ? .partial(match) : .unique(match)
+        }
+        return projectList.truncated ? .unknown : .missing
+    }
+
+    static func transcriptURL(for metadata: URL, maxProjects: Int = maxProjects) -> URL? {
+        transcriptLookup(for: metadata, maxProjects: maxProjects).readableURL
     }
 
     static func isTranscriptFile(_ url: URL) -> Bool {
