@@ -55,6 +55,10 @@ public enum CursorAgentTranscript {
     static let tailLineCount = 40
     /// A tool call's arguments in a transcript message.
     static let maxToolInputCharacters = 4_000
+    /// Bounded scan limits for Grok host JSONL exports.
+    static let maxHostTranscriptBytes: Int64 = 16 * 1024 * 1024
+    static let maxHostTranscriptLines = 50_000
+    static let maxHostTranscriptLineBytes = 2 * 1024 * 1024
 
     // MARK: - Discovery
 
@@ -235,6 +239,89 @@ public enum CursorAgentTranscript {
         )
     }
 
+    /// Confirms that a legacy JSONL file has actual transcript content (not an
+    /// empty or non-transcript file matching only by path).
+    static func isValidLegacyTranscript(fileURL: URL) -> Bool {
+        guard isTranscript(fileURL), isRegularFile(fileURL),
+              SessionParsing.fileSize(fileURL) > 0
+        else { return false }
+        for line in JSONLHeadTail.headLines(url: fileURL, count: headLineCount, maxBytes: headByteBudget) {
+            guard let object = SessionParsing.json(line) else { continue }
+            if let role = SessionParsing.string(object["role"]),
+               role == "user" || role == "assistant" {
+                if !text(of: object).isEmpty || !parts(of: object).isEmpty {
+                    return true
+                }
+            }
+            if SessionParsing.string(object["type"]) == "turn_ended" {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func tailTimestamp(fileURL: URL) -> Date? {
+        for line in JSONLHeadTail.tailLines(url: fileURL, count: tailLineCount).reversed() {
+            guard let object = SessionParsing.json(line),
+                  SessionParsing.string(object["role"]) == "user",
+                  let stamp = CursorPromptEnvelope.timestamp(in: text(of: object))
+            else { continue }
+            return stamp
+        }
+        return nil
+    }
+
+    /// Top-level XML tags that Grok Build hosts inject into `role: "user"`
+    /// transcript lines. A line consisting solely of these blocks (and no
+    /// `<user_query>`) is system context, not user input.
+    static let hostInjectedContextTags: Set<String> = [
+        "available_subagent_types",
+        "available_subagent_models",
+        "dynamic_tools",
+        "dynamic_tool_namespaces",
+        "mcp_meta_tools",
+        "mcp_meta_tool_servers",
+        "manually_attached_skills",
+        "timestamp",
+    ]
+
+    static func isPureInjectedContext(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.first == "<" else { return false }
+        var cursor = trimmed.startIndex
+        var sawBlock = false
+        while cursor < trimmed.endIndex {
+            while cursor < trimmed.endIndex, trimmed[cursor].isWhitespace {
+                cursor = trimmed.index(after: cursor)
+            }
+            if cursor == trimmed.endIndex { break }
+            guard trimmed[cursor] == "<" else { return false }
+            let afterLT = trimmed.index(after: cursor)
+            guard afterLT < trimmed.endIndex, trimmed[afterLT] != "/" else { return false }
+            guard let gt = trimmed[afterLT...].firstIndex(of: ">") else { return false }
+            let inside = trimmed[afterLT..<gt]
+            let isSelfClosing = inside.last == "/"
+            let tagName = String(inside.prefix { !$0.isWhitespace && $0 != "/" }).lowercased()
+            guard !tagName.isEmpty,
+                  hostInjectedContextTags.contains(tagName) || HumanPromptText.isMetaTag(tagName)
+            else { return false }
+            let afterOpen = trimmed.index(after: gt)
+            if isSelfClosing {
+                cursor = afterOpen
+            } else {
+                let closeToken = "</\(tagName)>"
+                guard let closeRange = trimmed.range(
+                    of: closeToken,
+                    options: [.caseInsensitive],
+                    range: afterOpen..<trimmed.endIndex
+                ) else { return false }
+                cursor = closeRange.upperBound
+            }
+            sawBlock = true
+        }
+        return sawBlock
+    }
+
     // MARK: - Transcript
 
     /// Prompts as `.user` (the envelope removed, its `<timestamp>` kept as
@@ -250,13 +337,112 @@ public enum CursorAgentTranscript {
         return try readTranscript(fileURL: fileURL, range: range, hostExport: false)
     }
 
-    /// Host exports use the same role/message envelope. Status and error
-    /// rows are lifecycle records and contribute no conversation messages.
-    static func hostTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
+    /// Host exports use the same role/message envelope, scanned with explicit
+    /// byte, line-count, and per-line caps. Paging stops as soon as the page
+    /// extent is known rather than parsing the entire file.
+    static func hostTranscript(
+        fileURL: URL,
+        range: Range<Int>?,
+        maxBytes: Int64 = maxHostTranscriptBytes,
+        maxLines: Int = maxHostTranscriptLines,
+        maxLineBytes: Int = maxHostTranscriptLineBytes
+    ) throws -> TranscriptDocument {
         guard GrokHostSessionReader.isTranscriptFile(fileURL) else {
             throw SessionParseError.unreadable(fileURL.lastPathComponent)
         }
-        return try readTranscript(fileURL: fileURL, range: range, hostExport: true)
+        return try readBoundedHostTranscript(
+            fileURL: fileURL,
+            range: range,
+            maxBytes: maxBytes,
+            maxLines: maxLines,
+            maxLineBytes: maxLineBytes
+        )
+    }
+
+    private static func readBoundedHostTranscript(
+        fileURL: URL,
+        range: Range<Int>?,
+        maxBytes: Int64,
+        maxLines: Int,
+        maxLineBytes: Int
+    ) throws -> TranscriptDocument {
+        let lower = range.map { max(0, $0.lowerBound) }
+        let upper = range.map { max(max(0, $0.lowerBound), $0.upperBound) }
+        var messages: [SessionMessage] = []
+        var seenMessages = 0
+        var linesRead = 0
+        var hitLineLimit = false
+        var stoppedForRange = false
+
+        func append(_ role: SessionRole, _ text: String?, _ timestamp: Date? = nil) {
+            guard let text, !text.isEmpty else { return }
+            let seq = seenMessages
+            seenMessages += 1
+            if let lower, let upper {
+                if seq >= lower, seq < upper {
+                    messages.append(SessionMessage(seq: seq, role: role, text: text, timestamp: timestamp))
+                } else if seq >= upper {
+                    stoppedForRange = true
+                }
+            } else {
+                messages.append(SessionMessage(seq: seq, role: role, text: text, timestamp: timestamp))
+            }
+        }
+
+        let scan = JSONLLineScanner.scanLines(
+            in: fileURL,
+            maxBytes: maxBytes,
+            maxLineBytes: maxLineBytes
+        ) { line in
+            if linesRead >= maxLines {
+                hitLineLimit = true
+                return false
+            }
+            linesRead += 1
+            guard let object = SessionParsing.json(line) else { return true }
+            if object["type"] != nil || object["status"] != nil || object["error"] != nil { return true }
+            switch SessionParsing.string(object["role"]) {
+            case "user":
+                let raw = text(of: object)
+                let stamp = CursorPromptEnvelope.timestamp(in: raw)
+                let body = CursorPromptEnvelope.body(raw)
+                if !raw.contains("<user_query>"), isPureInjectedContext(raw) {
+                    append(.system, SessionParsing.string(body), stamp)
+                } else {
+                    append(.user, SessionParsing.string(body), stamp)
+                }
+            case "assistant":
+                if let message = object["message"] as? [String: Any],
+                   let text = SessionParsing.string(message["content"]) {
+                    append(.assistant, text)
+                } else {
+                    var prose: [String] = []
+                    for part in parts(of: object) {
+                        switch part["type"] as? String {
+                        case "text":
+                            if let text = SessionParsing.string(part["text"]) { prose.append(text) }
+                        case "tool_use":
+                            if !prose.isEmpty { append(.assistant, prose.joined(separator: "\n")); prose = [] }
+                            append(.tool, toolCallText(part))
+                        default:
+                            break
+                        }
+                    }
+                    if !prose.isEmpty { append(.assistant, prose.joined(separator: "\n")) }
+                }
+            default:
+                break
+            }
+            return !stoppedForRange
+        }
+        guard scan.opened else { throw SessionParseError.unreadable(fileURL.lastPathComponent) }
+        let hitBudget = !scan.reachedEnd || scan.oversizedLines > 0 || hitLineLimit
+        let truncated = hitBudget || stoppedForRange || (range != nil && messages.count != seenMessages)
+        return TranscriptDocument(
+            messages: messages,
+            totalMessageCount: seenMessages,
+            truncated: truncated
+        )
     }
 
     private static func readTranscript(
@@ -274,8 +460,13 @@ public enum CursorAgentTranscript {
             switch SessionParsing.string(object["role"]) {
             case "user":
                 let raw = text(of: object)
-                append(.user, SessionParsing.string(CursorPromptEnvelope.body(raw)),
-                       CursorPromptEnvelope.timestamp(in: raw))
+                let stamp = CursorPromptEnvelope.timestamp(in: raw)
+                let body = CursorPromptEnvelope.body(raw)
+                if !raw.contains("<user_query>"), isPureInjectedContext(raw) {
+                    append(.system, SessionParsing.string(body), stamp)
+                } else {
+                    append(.user, SessionParsing.string(body), stamp)
+                }
             case "assistant":
                 if hostExport, let message = object["message"] as? [String: Any],
                    let text = SessionParsing.string(message["content"]) {

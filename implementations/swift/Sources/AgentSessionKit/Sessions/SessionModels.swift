@@ -150,6 +150,18 @@ public struct SessionSummary: Identifiable, Hashable, Codable, Sendable {
         }
     }
 
+    /// Whether this session can be deleted by `SessionDeleter`.
+    ///
+    /// Prefer this over `provider.supportsDeletion`: a provider can host both
+    /// deletable legacy stores and read-only stores.
+    public var supportsDeletion: Bool {
+        guard provider.supportsDeletion else { return false }
+        if provider == .grok, GrokHostSessionReader.store(of: URL(fileURLWithPath: sourcePath)) != nil {
+            return false
+        }
+        return true
+    }
+
     public var hasKnownMessageCount: Bool { messageCount >= 0 }
 
     /// The harness to label this row with. Falls back to the provider's

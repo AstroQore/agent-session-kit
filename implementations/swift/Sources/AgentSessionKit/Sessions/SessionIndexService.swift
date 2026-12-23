@@ -121,12 +121,83 @@ public actor SessionIndexService {
         let url: URL
         let hash: String
         let rootPaths: [[String]]
+        let hostContext: GrokHostSessionReader.ScanContext?
 
-        init(adapter: any SessionProviderAdapter, url: URL, rootPaths: [[String]]) {
+        init(
+            adapter: any SessionProviderAdapter,
+            url: URL,
+            rootPaths: [[String]],
+            hostContext: GrokHostSessionReader.ScanContext? = nil
+        ) {
             self.adapter = adapter
             self.url = url
             self.hash = SessionIndexService.pathHash(url.path)
             self.rootPaths = rootPaths
+            self.hostContext = hostContext
+        }
+
+        func changeFingerprint() -> SessionChangeFingerprint? {
+            if let hostContext {
+                if let grok = adapter as? GrokSessionAdapter {
+                    return grok.changeFingerprint(fileURL: url, transcriptMap: hostContext.cliTranscripts)
+                }
+                if let cursor = adapter as? CursorSessionAdapter {
+                    return cursor.changeFingerprint(
+                        fileURL: url,
+                        transcriptMap: hostContext.desktopTranscripts,
+                        migratedLegacy: hostContext.desktopMigratedLegacy
+                    )
+                }
+            }
+            return adapter.changeFingerprint(fileURL: url)
+        }
+
+        func extractMetadata() throws -> SessionSummary {
+            if let hostContext {
+                if let grok = adapter as? GrokSessionAdapter {
+                    return try grok.extractMetadata(fileURL: url, transcriptMap: hostContext.cliTranscripts)
+                }
+                if let cursor = adapter as? CursorSessionAdapter {
+                    return try cursor.extractMetadata(fileURL: url, transcriptMap: hostContext.desktopTranscripts)
+                }
+            }
+            return try adapter.extractMetadata(fileURL: url)
+        }
+
+        func parseTranscript(range: Range<Int>?) throws -> TranscriptDocument {
+            if let hostContext {
+                if let grok = adapter as? GrokSessionAdapter {
+                    return try grok.parseTranscript(
+                        fileURL: url, range: range, transcriptMap: hostContext.cliTranscripts
+                    )
+                }
+                if let cursor = adapter as? CursorSessionAdapter {
+                    return try cursor.parseTranscript(
+                        fileURL: url,
+                        range: range,
+                        transcriptMap: hostContext.desktopTranscripts,
+                        migratedLegacy: hostContext.desktopMigratedLegacy
+                    )
+                }
+            }
+            return try adapter.parseTranscript(fileURL: url, range: range)
+        }
+
+        func hostSourceSize() -> Int64? {
+            guard let store = GrokHostSessionReader.store(of: url) else { return nil }
+            let body: URL?
+            if let hostContext {
+                switch store {
+                case .cli:
+                    body = hostContext.cliTranscripts.url(forMetadata: url)
+                case .desktop:
+                    body = hostContext.desktopTranscripts.url(forMetadata: url)
+                        ?? hostContext.desktopMigratedLegacy[url.path]
+                }
+            } else {
+                body = adapter.transcriptFileURL(for: url)
+            }
+            return GrokHostSessionReader.sourceSize(metadata: url, body: body)
         }
 
         func canRead() -> Bool {
@@ -447,11 +518,48 @@ public actor SessionIndexService {
     private static func discover(
         registry: SessionProviderRegistry, home: String, newestFirst: Bool
     ) -> [Source?] {
-        var sources: [(source: Source, mtime: Int64)] = []
+        let homeURL = URL(fileURLWithPath: home)
+        let hasGrok = registry.adapters.contains { $0 is GrokSessionAdapter }
+        let hasCursor = registry.adapters.contains { $0 is CursorSessionAdapter }
+        let cliTranscripts = hasGrok
+            ? GrokHostSessionReader.buildTranscriptMap(home: homeURL, store: .cli)
+            : .empty
+        let desktopTranscripts = hasCursor
+            ? GrokHostSessionReader.buildTranscriptMap(home: homeURL, store: .desktop)
+            : .empty
+
+        var desktopMigratedLegacy: [String: URL] = [:]
+        var discoveredByIndex: [[URL]] = []
+        discoveredByIndex.reserveCapacity(registry.adapters.count)
         for adapter in registry.adapters {
+            guard !Task.isCancelled else {
+                discoveredByIndex.append([])
+                continue
+            }
+            if let cursor = adapter as? CursorSessionAdapter {
+                let discovered = cursor.discoverSessionFiles(
+                    homeDirectory: home,
+                    transcriptMap: desktopTranscripts
+                )
+                desktopMigratedLegacy = discovered.migratedLegacy
+                discoveredByIndex.append(discovered.files)
+            } else {
+                discoveredByIndex.append(adapter.discoverSessionFiles(homeDirectory: home))
+            }
+        }
+        let hostContext = GrokHostSessionReader.ScanContext(
+            cliTranscripts: cliTranscripts,
+            desktopTranscripts: desktopTranscripts,
+            desktopMigratedLegacy: desktopMigratedLegacy
+        )
+
+        var sources: [(source: Source, mtime: Int64)] = []
+        for (adapter, urls) in zip(registry.adapters, discoveredByIndex) {
             guard !Task.isCancelled else { break }
             let roots = adapter.roots(homeDirectory: home).map(SessionPathGuard.pathComponents)
-            for url in adapter.discoverSessionFiles(homeDirectory: home) {
+            let contextForAdapter: GrokHostSessionReader.ScanContext? =
+                (adapter is GrokSessionAdapter || adapter is CursorSessionAdapter) ? hostContext : nil
+            for url in urls {
                 guard !Task.isCancelled else { break }
                 // Virtual locators retain their adapter's existing order.
                 // A bounded cold pass puts recent filesystem sources first;
@@ -462,7 +570,7 @@ public actor SessionIndexService {
                 } else {
                     mtime = .min
                 }
-                sources.append((Source(adapter: adapter, url: url, rootPaths: roots), mtime))
+                sources.append((Source(adapter: adapter, url: url, rootPaths: roots, hostContext: contextForAdapter), mtime))
             }
         }
         if newestFirst { sources.sort { $0.mtime > $1.mtime } }
@@ -525,6 +633,10 @@ public actor SessionIndexService {
                         _ = malloc_zone_pressure_relief(nil, 0)
                     }
                 }
+                if !processed.invalidatedPaths.isEmpty {
+                    try await store.removeSessions(sourcePathIn: processed.invalidatedPaths)
+                    result.pruned += processed.invalidatedPaths.count
+                }
                 offset += processed.checked
                 if processed.budgetExhausted { break }
             } catch {
@@ -550,6 +662,7 @@ public actor SessionIndexService {
         var deferred = 0
         var bytes: Int64 = 0
         var entries: [SessionIndexStore.IndexBatchEntry] = []
+        var invalidatedPaths: [String] = []
         var budgetExhausted = false
     }
 
@@ -577,7 +690,7 @@ public actor SessionIndexService {
 
             guard let source,
                   source.canRead(),
-                  let before = source.adapter.changeFingerprint(fileURL: source.url),
+                  let before = source.changeFingerprint(),
                   !cursors[source.hash].matches(before, acceptingPartial: budget != nil) else {
                 result.checked += 1
                 report(result.checked)
@@ -651,17 +764,17 @@ public actor SessionIndexService {
                             }
                             result.bytes += extra
                             readWholeHead = true
-                            summary = try source.adapter.extractMetadata(fileURL: source.url)
+                            summary = try source.extractMetadata()
                         }
                     } else {
-                        summary = try source.adapter.extractMetadata(fileURL: source.url)
+                        summary = try source.extractMetadata()
                     }
                     let excerpts: [SessionIndexStore.MessageExcerpt]?
                     if indexBodies {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
                         result.parsed += 1
                         do {
-                            let document = try source.adapter.parseTranscript(fileURL: source.url, range: nil)
+                            let document = try source.parseTranscript(range: nil)
                             excerpts = Self.excerpts(from: document, provider: summary.provider)
                         } catch SessionParseError.unsupportedVersion {
                             // A store this build lists but cannot read the
@@ -685,7 +798,7 @@ public actor SessionIndexService {
                 // If it changed during the read, leave the old cursor and
                 // retry on a later refresh. A partial read never marks newer
                 // contents as indexed.
-                if !Task.isCancelled, source.canRead(), source.adapter.changeFingerprint(fileURL: source.url) == before {
+                if !Task.isCancelled, source.canRead(), source.changeFingerprint() == before {
                     result.entries.append(entry)
                     excerptBytes += entry.excerpts?.reduce(0) { $0 + $1.excerpt.utf8.count } ?? 0
                 }
@@ -698,6 +811,15 @@ public actor SessionIndexService {
                 result.changed -= 1
                 result.budgetExhausted = true
                 break
+            } catch SessionParseError.invalidFormat {
+                if !Task.isCancelled, cursors[source.hash] != nil,
+                   source.canRead(), source.changeFingerprint() == before {
+                    result.invalidatedPaths.append(source.url.path)
+                }
+                KitLog.warn(
+                    "Session index: skipped \(source.adapter.provider.rawValue) file "
+                        + "\(KitLog.sanitize(source.url.lastPathComponent))."
+                )
             } catch {
                 KitLog.warn(
                     "Session index: skipped \(source.adapter.provider.rawValue) file "
@@ -729,7 +851,7 @@ public actor SessionIndexService {
               let physical = SessionChangeFingerprint.file(at: source.url) else { return nil }
         if (source.adapter.provider == .grok || source.adapter.provider == .cursor),
            GrokHostSessionReader.store(of: source.url) != nil {
-            return source.adapter.changeFingerprint(fileURL: source.url)?.size
+            return source.hostSourceSize()
         }
         switch source.adapter.provider {
         case .grok:

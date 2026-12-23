@@ -202,6 +202,482 @@ final class GrokHostSessionTests: XCTestCase {
         XCTAssertEqual(cli.discoverSessions(homeDirectory: home.path).map(\.sessionID), [id])
     }
 
+    // MARK: - K1: Bounded host transcript reads & paging
+
+    func testK1HostTranscriptBoundsPagingAndOversizedLines() throws {
+        let meta = try card("k1-paged", store: "agent-host")
+        var lines: [String] = []
+        for i in 0..<30 {
+            lines.append(#"{"role":"user","message":{"content":[{"type":"text","text":"question \#(i)"}]}}"#)
+        }
+        _ = try write(
+            lines.joined(separator: "\n") + "\n",
+            ".grok/agent-host/projects/sample/agent-transcripts/k1-paged/k1-paged.jsonl"
+        )
+        let page = try cli.parseTranscript(fileURL: meta, range: 0..<2)
+        XCTAssertEqual(page.messages.map(\.text), ["question 0", "question 1"])
+        XCTAssertTrue(page.truncated)
+        XCTAssertLessThan(page.totalMessageCount, 10, "Paging should stop early instead of parsing the entire file")
+
+        let oversizedMeta = try card("k1-oversized", store: "agent-host")
+        let hugePayload = String(repeating: "x", count: 2_200_000)
+        let oversizedContent = """
+        {"role":"user","message":{"content":[{"type":"text","text":"before oversized"}]}}
+        {"role":"assistant","message":{"content":[{"type":"text","text":"\(hugePayload)"}]}}
+        {"role":"assistant","message":{"content":[{"type":"text","text":"after oversized"}]}}
+
+        """
+        _ = try write(
+            oversizedContent,
+            ".grok/agent-host/projects/sample/agent-transcripts/k1-oversized/k1-oversized.jsonl"
+        )
+        let full = try cli.parseTranscript(fileURL: oversizedMeta, range: nil)
+        XCTAssertEqual(full.messages.map(\.text), ["before oversized", "after oversized"])
+        XCTAssertTrue(full.truncated, "Skipping an oversized line must mark the transcript truncated")
+    }
+
+    // MARK: - K2: Conservative migration deduplication
+
+    func testK2aMigrationRequiresUniquenessAcrossSQLiteAndJSONL() throws {
+        let id = "aabbccdd-0000-0000-0000-000000000021"
+        let store = try CursorStoreFixture.write(
+            home: home, agentID: id, card: ["agentId": id], blobs: []
+        )
+        _ = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"legacy jsonl"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl"
+        )
+        let migrated = try card(id, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        XCTAssertEqual(discovered.count, 2, "Both legacy formats present must not suppress the legacy SQLite row")
+        XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(store) })
+        XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(migrated) })
+    }
+
+    func testK2bMigrationKeepsBothRowsWhenLegacyGrowsAfterMigration() throws {
+        let id = "aabbccdd-0000-0000-0000-000000000022"
+        let legacyJSONL = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"original legacy"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl"
+        )
+        let migrated = try card(id, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        let hostBody = try body(id, store: "agent-host-daemon", reply: "host export")
+        // Simulate old client appending to legacy JSONL after host export was written.
+        let futureDate = Date().addingTimeInterval(60)
+        try (#"{"role":"assistant","message":{"content":[{"type":"text","text":"original legacy"}]}}"# + "\n"
+            + #"{"role":"assistant","message":{"content":[{"type":"text","text":"appended after migration"}]}}"# + "\n")
+            .write(to: legacyJSONL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: legacyJSONL.path)
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        XCTAssertEqual(discovered.count, 2, "Legacy source newer than host body must keep both rows")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hostBody.path))
+        XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(migrated) })
+    }
+
+    func testK2cMigrationRejectsEmptyLegacyJSONL() throws {
+        let id = "aabbccdd-0000-0000-0000-000000000023"
+        let emptyLegacy = try write(
+            "",
+            ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl"
+        )
+        let migrated = try card(id, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        XCTAssertEqual(discovered.count, 2, "An empty legacy JSONL must not pass migration verification")
+        XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(emptyLegacy) })
+        XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(migrated) })
+    }
+
+    func testK2dMigrationAllowsZeroByteWALAndRejectsNonEmptyWAL() throws {
+        let zeroID = "aabbccdd-0000-0000-0000-000000000024"
+        let blobID = CursorStoreFixture.BlobID(seed: 24)
+        let zeroStore = try CursorStoreFixture.write(
+            home: home,
+            agentID: zeroID,
+            card: ["agentId": zeroID, "latestRootBlobId": blobID.hex],
+            blobs: [.init(id: blobID, message: CursorStoreFixture.assistantMessage("zerowalbody"))]
+        )
+        FileManager.default.createFile(atPath: zeroStore.path + "-wal", contents: Data())
+        let zeroMigrated = try card(zeroID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+
+        let nonEmptyID = "aabbccdd-0000-0000-0000-000000000025"
+        let nonEmptyStore = try CursorStoreFixture.write(
+            home: home, agentID: nonEmptyID, card: ["agentId": nonEmptyID], blobs: []
+        )
+        FileManager.default.createFile(atPath: nonEmptyStore.path + "-wal", contents: Data(repeating: 0x01, count: 4096))
+        let nonEmptyMigrated = try card(nonEmptyID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        let paths = Set(discovered.map(SessionPathGuard.pathComponents))
+        XCTAssertFalse(paths.contains(SessionPathGuard.pathComponents(zeroStore)), "0-byte -wal should be treated as checkpointed")
+        XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(zeroMigrated)))
+        XCTAssertEqual(try desktop.parseTranscript(fileURL: zeroMigrated).messages.map(\.text), ["zerowalbody"])
+
+        XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(nonEmptyStore)), "Non-empty -wal must keep legacy row")
+        XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(nonEmptyMigrated)))
+    }
+
+    // MARK: - K3: Indexed card identity mismatch vs transient unreadable
+
+    func testK3IndexedCardIdentityMismatchClearsRowWhileTransientUnreadableKeepsIt() async throws {
+        let meta = try card("k3-session", store: "agent-host")
+        _ = try body("k3-session", store: "agent-host", reply: "k3indexedtoken")
+        let service = try index()
+        await service.refreshIndex()
+        let initialSummaries = try await service.allSummaries()
+        XCTAssertEqual(initialSummaries.map(\.sessionID), ["k3-session"])
+        let initialHits = try await service.search("k3indexedtoken")
+        XCTAssertEqual(initialHits.count, 1)
+
+        // Transient mid-write: truncated JSON must preserve the indexed row and FTS excerpts.
+        try #"{"schemaVersion": 1, "sessionId":"#.write(to: meta, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: meta.path)
+        await service.refreshIndex()
+        let duringWriteSummaries = try await service.allSummaries()
+        XCTAssertEqual(duringWriteSummaries.map(\.sessionID), ["k3-session"])
+        let duringWriteHits = try await service.search("k3indexedtoken")
+        XCTAssertEqual(duringWriteHits.count, 1)
+
+        // Persistent identity mismatch: valid JSON with wrong sessionId must clear summary and FTS excerpts.
+        _ = try card("k3-session", store: "agent-host", overrides: ["sessionId": "k3-other-id"])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(20)], ofItemAtPath: meta.path)
+        await service.refreshIndex()
+        let afterMismatchSummaries = try await service.allSummaries()
+        XCTAssertTrue(afterMismatchSummaries.isEmpty, "Mismatched card must be removed from index")
+        let afterMismatchHits = try await service.search("k3indexedtoken")
+        XCTAssertTrue(afterMismatchHits.isEmpty, "FTS excerpts for mismatched card must be removed")
+    }
+
+    // MARK: - K4: System-injected user lines
+
+    func testK4InjectedContextLinesClassifiedAsSystemAndExcludedFromUserSearch() async throws {
+        let meta = try card("k4-injected", store: "agent-host")
+        let transcript = """
+        {"role":"user","message":{"content":[{"type":"text","text":"<available_subagent_types>subagent_alpha_token</available_subagent_types>\\n<available_subagent_models>model_beta_token</available_subagent_models>\\n<dynamic_tools>dyn_tool_gamma_token</dynamic_tools>"}]}}
+        {"role":"user","message":{"content":[{"type":"text","text":"<mcp_meta_tools>mcp_delta_token</mcp_meta_tools>"}]}}
+        {"role":"user","message":{"content":[{"type":"text","text":"<manually_attached_skills>skill_epsilon_token</manually_attached_skills>\\n<timestamp>Tuesday, Aug 18, 2026, 5:39 PM (UTC+8)</timestamp>\\n<user_query>\\nreal_query_zeta_token\\n</user_query>"}]}}
+        {"role":"user","message":{"content":[{"type":"text","text":"plain_user_eta_token with <dynamic_tools> mention"}]}}
+        {"role":"assistant","message":{"content":[{"type":"text","text":"assistant_theta_token"}]}}
+
+        """
+        _ = try write(
+            transcript,
+            ".grok/agent-host/projects/sample/agent-transcripts/k4-injected/k4-injected.jsonl"
+        )
+        let doc = try cli.parseTranscript(fileURL: meta, range: nil)
+        XCTAssertEqual(doc.messages.map(\.role), [.system, .system, .user, .user, .assistant])
+        XCTAssertEqual(doc.messages[2].text, "real_query_zeta_token")
+        XCTAssertEqual(doc.messages[3].text, "plain_user_eta_token with <dynamic_tools> mention")
+
+        let service = try index()
+        await service.refreshIndex()
+        let userHitsForInjected = try await service.search("dyn_tool_gamma_token", scopes: [.user])
+        XCTAssertTrue(userHitsForInjected.isEmpty, "Injected tags must not appear in user-scoped search")
+        let defaultHitsForMcp = try await service.search("mcp_delta_token", scopes: SessionSearchScope.defaultScopes)
+        XCTAssertTrue(defaultHitsForMcp.isEmpty, "Injected tags must not appear in default search scopes")
+        let systemHits = try await service.search("dyn_tool_gamma_token", scopes: [.system])
+        XCTAssertEqual(systemHits.count, 1)
+        let queryHits = try await service.search("real_query_zeta_token", scopes: [.user])
+        XCTAssertEqual(queryHits.count, 1)
+        let plainHits = try await service.search("plain_user_eta_token", scopes: [.user])
+        XCTAssertEqual(plainHits.count, 1)
+    }
+
+    // MARK: - K5: Fingerprint semantics & bounded scan
+
+    func testK5FingerprintUsesMaxMtimeAndDistinguishesBodySourceAndMetaOnlyEdits() async throws {
+        let meta = try card("k5-fp", store: "agent-host", overrides: ["title": "Title AAAA"])
+        let bodyA = try body("k5-fp", store: "agent-host", reply: "same reply")
+        let cardTime = Date(timeIntervalSince1970: 1_700_000_100)
+        let bodyTime = Date(timeIntervalSince1970: 1_700_000_200)
+        try FileManager.default.setAttributes([.modificationDate: cardTime], ofItemAtPath: meta.path)
+        try FileManager.default.setAttributes([.modificationDate: bodyTime], ofItemAtPath: bodyA.path)
+
+        let fp1 = try XCTUnwrap(cli.changeFingerprint(fileURL: meta))
+        let bodyStat = try SessionChangeFingerprint.statFingerprint(bodyA.path).get()
+        XCTAssertEqual(fp1.mtimeNanos, bodyStat.mtimeNanos, "mtimeNanos must be max(card, body), not their sum")
+
+        let service = try index()
+        await service.refreshIndex()
+        let beforeTitle = try await service.summary(provider: .grok, sessionID: "k5-fp")?.title
+        XCTAssertEqual(beforeTitle, "Title AAAA")
+
+        // Edit only meta.json with identical byte length and mtime still earlier than bodyTime.
+        _ = try card("k5-fp", store: "agent-host", overrides: ["title": "Title BBBB"])
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_700_000_150)],
+            ofItemAtPath: meta.path
+        )
+        let fpAfterMetaEdit = try XCTUnwrap(cli.changeFingerprint(fileURL: meta))
+        XCTAssertNotEqual(fp1, fpAfterMetaEdit, "Meta-only edit with same size and mtime < body mtime must move fingerprint")
+        await service.refreshIndex()
+        let afterTitle = try await service.summary(provider: .grok, sessionID: "k5-fp")?.title
+        XCTAssertEqual(afterTitle, "Title BBBB")
+
+        // Move body to a different project path with identical size and identical mtime.
+        let bodyContent = try Data(contentsOf: bodyA)
+        try FileManager.default.removeItem(at: bodyA)
+        let bodyB = home.appendingPathComponent(".grok/agent-host/projects/other/agent-transcripts/k5-fp/k5-fp.jsonl")
+        try FileManager.default.createDirectory(at: bodyB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bodyContent.write(to: bodyB)
+        try FileManager.default.setAttributes([.modificationDate: bodyTime], ofItemAtPath: bodyB.path)
+
+        let fpAfterSourceSwitch = try XCTUnwrap(cli.changeFingerprint(fileURL: meta))
+        XCTAssertNotEqual(fpAfterMetaEdit, fpAfterSourceSwitch, "Switching body source with identical size and mtime must change fingerprint")
+    }
+
+    func testK5BoundedScanScale1000Sessions200Projects() async throws {
+        let projectCount = 200
+        let sessionCount = 1_000
+        let fm = FileManager.default
+        let metaBytes = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "sessionId": "PLACEHOLDER", "origin": "host-native",
+            "createdAtMs": 1_700_000_000_000, "updatedAtMs": 1_700_000_123_456,
+            "title": "Scale fixture", "isArchived": false,
+            "workspacePaths": ["/Users/example/project"],
+            "latestRootBlobIdHex": String(repeating: "ab", count: 32)
+        ])
+        let metaTemplate = String(decoding: metaBytes, as: UTF8.self)
+        let bodyData = Data(
+            (#"{"role":"user","message":{"content":[{"type":"text","text":"hi"}]}}"# + "\n").utf8
+        )
+
+        let cliSessions = home.appendingPathComponent(".grok/agent-host/sessions", isDirectory: true)
+        let cliProjects = home.appendingPathComponent(".grok/agent-host/projects", isDirectory: true)
+        try fm.createDirectory(at: cliSessions, withIntermediateDirectories: true)
+        for p in 0..<projectCount {
+            let dir = cliProjects.appendingPathComponent("proj-\(p)/agent-transcripts", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        for i in 0..<sessionCount {
+            let id = String(format: "scale-%04d", i)
+            let sDir = cliSessions.appendingPathComponent(id, isDirectory: true)
+            try fm.createDirectory(at: sDir, withIntermediateDirectories: true)
+            try Data(metaTemplate.replacingOccurrences(of: "PLACEHOLDER", with: id).utf8)
+                .write(to: sDir.appendingPathComponent("meta.json"))
+            let p = i % projectCount
+            let tDir = cliProjects.appendingPathComponent("proj-\(p)/agent-transcripts/\(id)", isDirectory: true)
+            try fm.createDirectory(at: tDir, withIntermediateDirectories: true)
+            try bodyData.write(to: tDir.appendingPathComponent("\(id).jsonl"))
+        }
+
+        let service = try index()
+        await service.refreshIndex()
+        let count = try await service.allSummaries().count
+        XCTAssertEqual(count, sessionCount)
+
+        // Second refresh with no changes must enumerate directories once per
+        // root/project (O(projects)), never O(sessions * projects).
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            var current: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let dirEnumerations = Counter()
+        let start = ContinuousClock.now
+        let refresh = await GrokHostSessionReader.withDirectoryEnumerationObserver({ dirEnumerations.increment() }) {
+            await service.refreshIndexFully()
+        }
+        let elapsed = ContinuousClock.now - start
+
+        XCTAssertEqual(refresh.changed, 0, "No-change refresh must not re-parse unchanged sessions")
+        XCTAssertEqual(refresh.written, 0)
+        // Expected: 1 (sessions/) + 1 (projects/) + 200 (proj-*/agent-transcripts/) = 202.
+        // Without single-pass mapping this would exceed 200,000.
+        XCTAssertLessThan(
+            dirEnumerations.current, 500,
+            "Expected O(projects) directory enumerations, got \(dirEnumerations.current)"
+        )
+        XCTAssertLessThan(elapsed, .seconds(5), "No-change refresh over 1000 sessions / 200 projects took \(elapsed)")
+    }
+
+    // MARK: - K6: Public transcript path & per-session deletability
+
+    func testK6PublicTranscriptPathAndDeletabilityAPIs() throws {
+        let cliMeta = try card("k6-cli", store: "agent-host")
+        let cliBody = try body("k6-cli", store: "agent-host")
+        let cliNoBodyMeta = try card("k6-cli-empty", store: "agent-host")
+        let desktopMeta = try card("k6-desktop", store: "agent-host-daemon")
+        let desktopBody = try body("k6-desktop", store: "agent-host-daemon")
+
+        let legacyID = "k6-legacy-cli"
+        let legacySummary = try write(
+            #"{"id":"\#(legacyID)","title":"Legacy CLI"}"#,
+            ".grok/sessions/%2FUsers%2Fexample/\(legacyID)/summary.json"
+        )
+        let legacyHistory = try write(
+            #"{"type":"user","content":"hello"}"# + "\n",
+            ".grok/sessions/%2FUsers%2Fexample/\(legacyID)/chat_history.jsonl"
+        )
+
+        let migratedID = "aabbccdd-0000-0000-0000-000000000060"
+        let migratedStore = try CursorStoreFixture.write(
+            home: home, agentID: migratedID, card: ["agentId": migratedID], blobs: []
+        )
+        let migratedMeta = try card(migratedID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+
+        let registry = SessionProviderRegistry(adapters: [cli, desktop])
+        let cliSum = try cli.extractMetadata(fileURL: cliMeta)
+        let cliNoBodySum = try cli.extractMetadata(fileURL: cliNoBodyMeta)
+        let legacySum = try cli.extractMetadata(fileURL: legacySummary)
+        let desktopSum = try desktop.extractMetadata(fileURL: desktopMeta)
+        let migratedSum = try desktop.extractMetadata(fileURL: migratedMeta)
+
+        XCTAssertFalse(cliSum.supportsDeletion, "Grok host CLI session must report supportsDeletion == false")
+        XCTAssertFalse(registry.supportsDeletion(for: cliSum))
+        XCTAssertTrue(legacySum.supportsDeletion, "Legacy Grok CLI session must report supportsDeletion == true")
+        XCTAssertTrue(registry.supportsDeletion(for: legacySum))
+        XCTAssertFalse(desktopSum.supportsDeletion)
+        XCTAssertFalse(registry.supportsDeletion(for: desktopSum))
+
+        XCTAssertEqual(
+            registry.transcriptFileURL(for: cliSum).map(SessionPathGuard.pathComponents),
+            SessionPathGuard.pathComponents(cliBody)
+        )
+        XCTAssertNil(registry.transcriptFileURL(for: cliNoBodySum))
+        XCTAssertEqual(
+            registry.transcriptFileURL(for: legacySum).map(SessionPathGuard.pathComponents),
+            SessionPathGuard.pathComponents(legacyHistory)
+        )
+        XCTAssertEqual(
+            registry.transcriptFileURL(for: desktopSum).map(SessionPathGuard.pathComponents),
+            SessionPathGuard.pathComponents(desktopBody)
+        )
+        XCTAssertEqual(
+            registry.transcriptFileURL(for: migratedSum).map(SessionPathGuard.pathComponents),
+            SessionPathGuard.pathComponents(migratedStore)
+        )
+    }
+
+    // MARK: - K7: Additional edge-case coverage
+
+    func testK7OversizedMetadataRejected() throws {
+        let padding = String(repeating: "a", count: 70 * 1024)
+        let meta = try card("k7-huge-meta", store: "agent-host", overrides: ["title": padding])
+        XCTAssertThrowsError(try cli.extractMetadata(fileURL: meta)) { error in
+            if case SessionParseError.invalidFormat = error { return }
+            XCTFail("Expected invalidFormat for >64 KiB meta.json, got \(error)")
+        }
+        XCTAssertTrue(cli.discoverSessions(homeDirectory: home.path).isEmpty)
+    }
+
+    func testK7SameIDLegacyAndHostGrokCLICoexist() async throws {
+        let id = "k7-shared-cli-id"
+        let legacySummary = try write(
+            #"{"id":"\#(id)","title":"Old CLI"}"#,
+            ".grok/sessions/%2FUsers%2Fexample/\(id)/summary.json"
+        )
+        let legacyHistory = try write(
+            #"{"type":"user","content":"legacycliunique"}"# + "\n",
+            ".grok/sessions/%2FUsers%2Fexample/\(id)/chat_history.jsonl"
+        )
+        let hostMeta = try card(id, store: "agent-host", overrides: ["title": "New Host CLI"])
+        let hostBody = try body(id, store: "agent-host", reply: "hostcliunique")
+
+        let discovered = cli.discoverSessionFiles(homeDirectory: home.path)
+        XCTAssertEqual(discovered.count, 2)
+        let service = try index()
+        await service.refreshIndex()
+        let summaries = try await service.allSummaries()
+        XCTAssertEqual(summaries.count, 2)
+        let legacyRow = try XCTUnwrap(summaries.first {
+            SessionPathGuard.pathComponents(URL(fileURLWithPath: $0.sourcePath))
+                == SessionPathGuard.pathComponents(legacySummary)
+        })
+        let hostRow = try XCTUnwrap(summaries.first {
+            SessionPathGuard.pathComponents(URL(fileURLWithPath: $0.sourcePath))
+                == SessionPathGuard.pathComponents(hostMeta)
+        })
+        XCTAssertTrue(legacyRow.supportsDeletion)
+        XCTAssertFalse(hostRow.supportsDeletion)
+        XCTAssertEqual(
+            cli.transcriptFileURL(for: legacyRow).map(SessionPathGuard.pathComponents),
+            SessionPathGuard.pathComponents(legacyHistory)
+        )
+        XCTAssertEqual(
+            cli.transcriptFileURL(for: hostRow).map(SessionPathGuard.pathComponents),
+            SessionPathGuard.pathComponents(hostBody)
+        )
+        let legacyHits = try await service.search("legacycliunique")
+        let hostHits = try await service.search("hostcliunique")
+        XCTAssertEqual(
+            legacyHits.map { SessionPathGuard.pathComponents(URL(fileURLWithPath: $0.summary.sourcePath)) },
+            [SessionPathGuard.pathComponents(legacySummary)]
+        )
+        XCTAssertEqual(
+            hostHits.map { SessionPathGuard.pathComponents(URL(fileURLWithPath: $0.summary.sourcePath)) },
+            [SessionPathGuard.pathComponents(hostMeta)]
+        )
+    }
+
+    func testK7SymlinksRefusedAtEveryLayer() throws {
+        // Build a real external mirror so every symlink resolves to valid data if followed.
+        let external = home.appendingPathComponent("external-mirror", isDirectory: true)
+        let realMeta = external.appendingPathComponent(".grok/agent-host/sessions/sym-id/meta.json")
+        let realBody = external.appendingPathComponent(".grok/agent-host/projects/proj/agent-transcripts/sym-id/sym-id.jsonl")
+        try FileManager.default.createDirectory(at: realMeta.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: realBody.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let metaData = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1, "sessionId": "sym-id", "origin": "host-native",
+            "createdAtMs": 1_700_000_000_000, "updatedAtMs": 1_700_000_123_456,
+            "title": "External", "isArchived": false,
+            "workspacePaths": ["/Users/example/project"],
+            "latestRootBlobIdHex": String(repeating: "ab", count: 32)
+        ])
+        try metaData.write(to: realMeta)
+        try (#"{"role":"user","message":{"content":[{"type":"text","text":"external secret"}]}}"# + "\n")
+            .write(to: realBody, atomically: true, encoding: .utf8)
+
+        let metaLayers = [
+            ".grok",
+            ".grok/agent-host",
+            ".grok/agent-host/sessions",
+            ".grok/agent-host/sessions/sym-id",
+            ".grok/agent-host/sessions/sym-id/meta.json",
+        ]
+        for (idx, rel) in metaLayers.enumerated() {
+            let sandbox = home.appendingPathComponent("sym-meta-\(idx)", isDirectory: true)
+            let linkURL = sandbox.appendingPathComponent(rel)
+            let targetURL = external.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: targetURL)
+            XCTAssertTrue(cli.discoverSessionFiles(homeDirectory: sandbox.path).isEmpty, "Meta symlink at layer \(rel) must be refused")
+            let candidateMeta = sandbox.appendingPathComponent(".grok/agent-host/sessions/sym-id/meta.json")
+            XCTAssertThrowsError(try cli.extractMetadata(fileURL: candidateMeta), "extractMetadata must refuse symlink at layer \(rel)")
+        }
+
+        let bodyLayers = [
+            ".grok/agent-host/projects",
+            ".grok/agent-host/projects/proj",
+            ".grok/agent-host/projects/proj/agent-transcripts",
+            ".grok/agent-host/projects/proj/agent-transcripts/sym-id",
+            ".grok/agent-host/projects/proj/agent-transcripts/sym-id/sym-id.jsonl",
+        ]
+        for (idx, rel) in bodyLayers.enumerated() {
+            let sandbox = home.appendingPathComponent("sym-body-\(idx)", isDirectory: true)
+            let localMeta = sandbox.appendingPathComponent(".grok/agent-host/sessions/sym-id/meta.json")
+            try FileManager.default.createDirectory(at: localMeta.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try metaData.write(to: localMeta)
+            let linkURL = sandbox.appendingPathComponent(rel)
+            let targetURL = external.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: targetURL)
+            XCTAssertTrue(try cli.parseTranscript(fileURL: localMeta).messages.isEmpty, "Body symlink at layer \(rel) must be refused")
+        }
+    }
+
     // MARK: - Synthetic stores
 
     private func index() throws -> SessionIndexService {

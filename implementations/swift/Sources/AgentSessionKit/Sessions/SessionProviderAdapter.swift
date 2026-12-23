@@ -78,6 +78,18 @@ public protocol SessionProviderAdapter: Sendable {
     /// in one shared database, where the file's fingerprint would re-read all
     /// of them after a turn in any one.
     func changeFingerprint(fileURL: URL) -> SessionChangeFingerprint?
+
+    /// The on-disk transcript file for the session at `fileURL`, when one
+    /// exists. Defaults to `fileURL` itself; adapters whose summary file and
+    /// transcript body live at different paths return the resolved body file,
+    /// or `nil` when no body file exists yet.
+    func transcriptFileURL(for fileURL: URL) -> URL?
+
+    /// Whether `summary` can be deleted by `SessionDeleter`. Defaults to
+    /// `provider.supportsDeletion`; adapters that mix deletable and read-only
+    /// stores under one provider answer per session so hosts do not have to
+    /// guess from `provider`.
+    func supportsDeletion(for summary: SessionSummary) -> Bool
 }
 
 public extension SessionProviderAdapter {
@@ -93,6 +105,18 @@ public extension SessionProviderAdapter {
 
     func changeFingerprint(fileURL: URL) -> SessionChangeFingerprint? {
         SessionChangeFingerprint.file(at: fileURL)
+    }
+
+    func transcriptFileURL(for fileURL: URL) -> URL? {
+        fileURL
+    }
+
+    func transcriptFileURL(for summary: SessionSummary) -> URL? {
+        transcriptFileURL(for: URL(fileURLWithPath: summary.sourcePath))
+    }
+
+    func supportsDeletion(for summary: SessionSummary) -> Bool {
+        provider.supportsDeletion
     }
 
     /// Discover + describe in one pass, dropping files that do not
@@ -218,6 +242,17 @@ public struct SessionProviderRegistry: Sendable {
 
     public func adapter(for provider: SessionProvider) -> (any SessionProviderAdapter)? {
         byProvider[provider]
+    }
+
+    /// The on-disk transcript file for `summary`, or `nil` when no body file
+    /// exists yet or no adapter is registered for `summary.provider`.
+    public func transcriptFileURL(for summary: SessionSummary) -> URL? {
+        adapter(for: summary.provider)?.transcriptFileURL(for: summary)
+    }
+
+    /// Whether `summary` can be deleted by `SessionDeleter`.
+    public func supportsDeletion(for summary: SessionSummary) -> Bool {
+        adapter(for: summary.provider)?.supportsDeletion(for: summary) ?? false
     }
 
     public var providers: [SessionProvider] { adapters.map(\.provider) }
