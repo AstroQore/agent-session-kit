@@ -50,6 +50,10 @@ public protocol SessionProviderAdapter: Sendable {
     /// symlinks are skipped.
     func discoverSessionFiles(homeDirectory: String) -> [URL]
 
+    /// Session files under `roots`, plus whether discovery hit an internal
+    /// project or session scan cap.
+    func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult
+
     /// Cheap metadata for a list row. Reads only the head / tail of
     /// large files and never throws on individual malformed lines.
     func extractMetadata(fileURL: URL) throws -> SessionSummary
@@ -83,6 +87,10 @@ public protocol SessionProviderAdapter: Sendable {
     /// exists. Defaults to `fileURL` itself; adapters whose summary file and
     /// transcript body live at different paths return the resolved body file,
     /// or `nil` when no body file exists yet.
+    ///
+    /// For database-backed row locators (such as `<database>/<session id>`),
+    /// returning a non-`nil` URL does not imply that the returned path exists
+    /// as a physical file on disk.
     func transcriptFileURL(for fileURL: URL) -> URL?
 
     /// Whether `summary` can be deleted by `SessionDeleter`. Defaults to
@@ -92,7 +100,22 @@ public protocol SessionProviderAdapter: Sendable {
     func supportsDeletion(for summary: SessionSummary) -> Bool
 }
 
+public struct SessionDiscoveryResult: Hashable, Sendable {
+    public let files: [URL]
+    /// True when discovery hit a per-store project or session scan cap,
+    /// so additional sessions or transcript exports on disk were not visited.
+    public let truncated: Bool
+
+    public init(files: [URL], truncated: Bool = false) {
+        self.files = files
+        self.truncated = truncated
+    }
+}
+
 public extension SessionProviderAdapter {
+    func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
+        SessionDiscoveryResult(files: discoverSessionFiles(homeDirectory: homeDirectory), truncated: false)
+    }
     func boundedIndexReadPlan(
         fileURL: URL, sourceBytes: Int64, indexBodies: Bool
     ) -> SessionIndexReadPlan? {
@@ -246,6 +269,10 @@ public struct SessionProviderRegistry: Sendable {
 
     /// The on-disk transcript file for `summary`, or `nil` when no body file
     /// exists yet or no adapter is registered for `summary.provider`.
+    ///
+    /// For database-backed row locators (such as `<database>/<session id>`),
+    /// returning a non-`nil` URL does not imply that the returned path exists
+    /// as a physical file on disk.
     public func transcriptFileURL(for summary: SessionSummary) -> URL? {
         adapter(for: summary.provider)?.transcriptFileURL(for: summary)
     }

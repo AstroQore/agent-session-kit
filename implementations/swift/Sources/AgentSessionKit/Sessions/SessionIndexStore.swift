@@ -571,14 +571,19 @@ public actor SessionIndexStore {
     func pruneConfirmedMissing(
         existingPathHashes: Set<String>,
         providers: Set<SessionProvider>,
-        homeDirectory: String
+        homeDirectory: String,
+        cursorMigrationReplacements: [[String]: URL]? = nil
     ) async throws -> Int {
         let candidates = try staleFiles(excluding: existingPathHashes).filter {
             $0.provider.map(providers.contains) == true
         }
         guard !candidates.isEmpty else { return 0 }
         let verification = Task.detached(priority: Task.currentPriority) {
-            Self.confirmMissing(candidates, home: URL(fileURLWithPath: homeDirectory))
+            Self.confirmMissing(
+                candidates,
+                home: URL(fileURLWithPath: homeDirectory),
+                cursorMigrationReplacements: cursorMigrationReplacements
+            )
         }
         let confirmed = await withTaskCancellationHandler {
             await verification.value
@@ -633,7 +638,9 @@ public actor SessionIndexStore {
     }
 
     private static func confirmMissing(
-        _ candidates: [StaleFile], home: URL
+        _ candidates: [StaleFile],
+        home: URL,
+        cursorMigrationReplacements: [[String]: URL]?
     ) -> (missing: [StaleFile], migrations: [(StaleFile, URL)]) {
         var confirmed: [StaleFile] = []
         var migrations: [(StaleFile, URL)] = []
@@ -655,9 +662,17 @@ public actor SessionIndexStore {
                 // store, a Claude sidecar file was mistaken for a session.
                 // Either way discovery will not hand it out again.
                 confirmed.append(file)
-            } else if file.provider == .cursor,
-                      let replacement = CursorSessionAdapter.migrationReplacement(for: URL(fileURLWithPath: file.path), home: home) {
-                migrations.append((file, replacement))
+            } else if file.provider == .cursor {
+                let fileURL = URL(fileURLWithPath: file.path)
+                let replacement: URL?
+                if let cursorMigrationReplacements {
+                    replacement = cursorMigrationReplacements[SessionPathGuard.pathComponents(fileURL)]
+                } else {
+                    replacement = CursorSessionAdapter.migrationReplacement(for: fileURL, home: home)
+                }
+                if let replacement {
+                    migrations.append((file, replacement))
+                }
             }
         }
         for (key, allRows) in databaseRows {

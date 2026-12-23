@@ -142,23 +142,30 @@ final class GrokHostSessionTests: XCTestCase {
         let migrated = try card(id, store: "agent-host-daemon", overrides: [
             "origin": "migrated-from-renderer-cas", "isArchived": true
         ])
-        XCTAssertEqual(desktop.discoverSessionFiles(homeDirectory: home.path).map(\.path), [migrated.path])
+        // Without a host body covering the legacy transcript, both rows remain visible;
+        // direct transcript reads on the migrated card can still fall back to legacy.
+        XCTAssertEqual(desktop.discoverSessionFiles(homeDirectory: home.path).count, 2)
         XCTAssertEqual(try desktop.parseTranscript(fileURL: migrated).messages.map(\.text), ["legacyfixture"])
+        await service.refreshIndex()
+        let beforeBody = try await service.allSummaries()
+        XCTAssertEqual(beforeBody.count, 2)
+
+        // Once the host body arrives and covers the legacy transcript, the host card
+        // replaces the legacy row and prunes it from the index.
+        _ = try write("""
+        {"role":"assistant","message":{"content":[{"type":"text","text":"legacyfixture"}]}}
+        {"role":"assistant","message":{"content":[{"type":"text","text":"canonicalfixture"}]}}
+
+        """, ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(id)/\(id).jsonl")
+        XCTAssertEqual(desktop.discoverSessionFiles(homeDirectory: home.path).map(\.path), [migrated.path])
         let refresh = await service.refreshIndexFully()
         XCTAssertEqual(refresh.pruned, 1)
         let canonical = try await service.allSummaries()
         XCTAssertEqual(canonical.map(\.sourcePath), [migrated.path])
         XCTAssertEqual(canonical.first?.isArchived, true)
-        let fallback = try await service.search("legacyfixture")
-        XCTAssertEqual(fallback.map(\.summary.sourcePath), [migrated.path])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path))
-
-        _ = try body(id, store: "agent-host-daemon", reply: "canonicalfixture")
-        await service.refreshIndex()
-        let replaced = try await service.search("legacyfixture")
         let updated = try await service.search("canonicalfixture")
-        XCTAssertTrue(replaced.isEmpty)
         XCTAssertEqual(updated.map(\.summary.sourcePath), [migrated.path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path))
     }
 
     func testMigrationLeavesNativeAndAmbiguousMatchesIndependent() throws {
@@ -197,8 +204,14 @@ final class GrokHostSessionTests: XCTestCase {
         {"role":"assistant","message":{"content":[{"type":"text","text":"legacy log fixture"}]}}
         """, ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl")
         _ = try card(id, store: "agent-host")
-        XCTAssertEqual(desktop.discoverSessionFiles(homeDirectory: home.path).map(\.path), [metadata.path])
+        // Without a host body, both rows are kept while the migrated card can still read legacy fallback.
+        XCTAssertEqual(desktop.discoverSessionFiles(homeDirectory: home.path).count, 2)
         XCTAssertEqual(try desktop.parseTranscript(fileURL: metadata).messages.map(\.text), ["legacy log fixture"])
+        // Once the host body covers the legacy JSONL content, only the host card is listed.
+        _ = try write("""
+        {"role":"assistant","message":{"content":[{"type":"text","text":"legacy log fixture"}]}}
+        """, ".grok/agent-host-daemon/projects/example/agent-transcripts/\(id)/\(id).jsonl")
+        XCTAssertEqual(desktop.discoverSessionFiles(homeDirectory: home.path).map(\.path), [metadata.path])
         XCTAssertEqual(cli.discoverSessions(homeDirectory: home.path).map(\.sessionID), [id])
     }
 
@@ -217,7 +230,7 @@ final class GrokHostSessionTests: XCTestCase {
         let page = try cli.parseTranscript(fileURL: meta, range: 0..<2)
         XCTAssertEqual(page.messages.map(\.text), ["question 0", "question 1"])
         XCTAssertTrue(page.truncated)
-        XCTAssertLessThan(page.totalMessageCount, 10, "Paging should stop early instead of parsing the entire file")
+        XCTAssertEqual(page.totalMessageCount, SessionSummary.unknownMessageCount, "Paging should stop early and report unknown total")
 
         let oversizedMeta = try card("k1-oversized", store: "agent-host")
         let hugePayload = String(repeating: "x", count: 2_200_000)
@@ -243,16 +256,18 @@ final class GrokHostSessionTests: XCTestCase {
         let store = try CursorStoreFixture.write(
             home: home, agentID: id, card: ["agentId": id], blobs: []
         )
-        _ = try write(
+        let legacyJSONL = try write(
             #"{"role":"assistant","message":{"content":[{"type":"text","text":"legacy jsonl"}]}}"# + "\n",
             ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl"
         )
         let migrated = try card(id, store: "agent-host-daemon", overrides: [
             "origin": "migrated-from-renderer-cas"
         ])
+        _ = try body(id, store: "agent-host-daemon", reply: "legacy jsonl")
         let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
-        XCTAssertEqual(discovered.count, 2, "Both legacy formats present must not suppress the legacy SQLite row")
+        XCTAssertEqual(discovered.count, 3, "Both legacy formats present must keep all three rows (SQLite, JSONL, and host)")
         XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(store) })
+        XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(legacyJSONL) })
         XCTAssertTrue(discovered.contains { SessionPathGuard.pathComponents($0) == SessionPathGuard.pathComponents(migrated) })
     }
 
@@ -306,23 +321,35 @@ final class GrokHostSessionTests: XCTestCase {
         let zeroMigrated = try card(zeroID, store: "agent-host-daemon", overrides: [
             "origin": "migrated-from-renderer-cas"
         ])
+        _ = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"zerowalbody"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(zeroID)/\(zeroID).jsonl"
+        )
 
         let nonEmptyID = "aabbccdd-0000-0000-0000-000000000025"
+        let nonEmptyBlob = CursorStoreFixture.BlobID(seed: 25)
         let nonEmptyStore = try CursorStoreFixture.write(
-            home: home, agentID: nonEmptyID, card: ["agentId": nonEmptyID], blobs: []
+            home: home,
+            agentID: nonEmptyID,
+            card: ["agentId": nonEmptyID, "latestRootBlobId": nonEmptyBlob.hex],
+            blobs: [.init(id: nonEmptyBlob, message: CursorStoreFixture.assistantMessage("nonemptywalbody"))]
         )
         FileManager.default.createFile(atPath: nonEmptyStore.path + "-wal", contents: Data(repeating: 0x01, count: 4096))
         let nonEmptyMigrated = try card(nonEmptyID, store: "agent-host-daemon", overrides: [
             "origin": "migrated-from-renderer-cas"
         ])
+        _ = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"nonemptywalbody"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(nonEmptyID)/\(nonEmptyID).jsonl"
+        )
 
         let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
         let paths = Set(discovered.map(SessionPathGuard.pathComponents))
-        XCTAssertFalse(paths.contains(SessionPathGuard.pathComponents(zeroStore)), "0-byte -wal should be treated as checkpointed")
+        XCTAssertFalse(paths.contains(SessionPathGuard.pathComponents(zeroStore)), "0-byte -wal allows safe read and content verification")
         XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(zeroMigrated)))
         XCTAssertEqual(try desktop.parseTranscript(fileURL: zeroMigrated).messages.map(\.text), ["zerowalbody"])
 
-        XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(nonEmptyStore)), "Non-empty -wal must keep legacy row")
+        XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(nonEmptyStore)), "Non-empty -wal prevents safe read and keeps legacy row")
         XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(nonEmptyMigrated)))
     }
 
@@ -676,6 +703,364 @@ final class GrokHostSessionTests: XCTestCase {
             try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: targetURL)
             XCTAssertTrue(try cli.parseTranscript(fileURL: localMeta).messages.isEmpty, "Body symlink at layer \(rel) must be refused")
         }
+    }
+
+    // MARK: - R1: Preserve non-host invalidFormat rows (no K3 regression)
+
+    func testR1TransientInvalidLegacyCursorJSONLPreservesIndexedRowAndFTS() async throws {
+        let id = "aabbccdd-0000-0000-0000-000000000091"
+        let legacyJSONL = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"r1legacyquestion"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"r1legacyanswer"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl"
+        )
+        let service = try index()
+        await service.refreshIndex()
+        let beforeSummaries = try await service.allSummaries()
+        XCTAssertEqual(beforeSummaries.map(\.sessionID), [id])
+        let beforeHits = try await service.search("r1legacyanswer")
+        XCTAssertEqual(beforeHits.count, 1)
+
+        // Simulate legacy Cursor JSONL mid-rewrite with non-empty unparseable bytes
+        // (triggers SessionParseError.invalidFormat in CursorAgentTranscript.summary).
+        try "not valid json lines during rewrite\n".write(to: legacyJSONL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(15)],
+            ofItemAtPath: legacyJSONL.path
+        )
+        await service.refreshIndex()
+
+        let afterSummaries = try await service.allSummaries()
+        XCTAssertEqual(afterSummaries.map(\.sessionID), [id], "Transiently invalid legacy Cursor JSONL must keep its indexed row")
+        let afterHits = try await service.search("r1legacyanswer")
+        XCTAssertEqual(afterHits.count, 1, "Transiently invalid legacy Cursor JSONL must keep its FTS excerpts")
+
+        // A host card with invalidFormat NOT caused by sessionId mismatch (e.g. schemaVersion 2)
+        // must also preserve its previously indexed row.
+        let hostMeta = try card("r1-host-schema", store: "agent-host")
+        _ = try body("r1-host-schema", store: "agent-host", reply: "r1hosttoken")
+        await service.refreshIndex()
+        let hostHitsBefore = try await service.search("r1hosttoken")
+        XCTAssertEqual(hostHitsBefore.count, 1)
+
+        _ = try card("r1-host-schema", store: "agent-host", overrides: ["schemaVersion": 2])
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(25)],
+            ofItemAtPath: hostMeta.path
+        )
+        await service.refreshIndex()
+        let hostSummaryAfter = try await service.summary(provider: .grok, sessionID: "r1-host-schema")
+        XCTAssertNotNil(hostSummaryAfter, "Host card with non-mismatch invalidFormat must keep its indexed row")
+        let hostHitsAfter = try await service.search("r1hosttoken")
+        XCTAssertEqual(hostHitsAfter.count, 1)
+    }
+
+    // MARK: - R2: Unknown totalMessageCount, truncated index cursor, bounded legacy fallback
+
+    func testR2UnknownTotalMessageCountOnEarlyStopAndBudgetTruncation() throws {
+        let meta = try card("r2-paged", store: "agent-host")
+        var lines: [String] = []
+        for i in 0..<30 {
+            lines.append(#"{"role":"user","message":{"content":[{"type":"text","text":"r2 question \#(i)"}]}}"#)
+        }
+        _ = try write(
+            lines.joined(separator: "\n") + "\n",
+            ".grok/agent-host/projects/sample/agent-transcripts/r2-paged/r2-paged.jsonl"
+        )
+        let page = try cli.parseTranscript(fileURL: meta, range: 0..<2)
+        XCTAssertEqual(page.messages.map(\.text), ["r2 question 0", "r2 question 1"])
+        XCTAssertTrue(page.truncated)
+        XCTAssertEqual(
+            page.totalMessageCount,
+            SessionSummary.unknownMessageCount,
+            "Early-stop paging must report unknown totalMessageCount (-1), not scanned count"
+        )
+
+        let oversizedMeta = try card("r2-oversized", store: "agent-host")
+        let hugePayload = String(repeating: "x", count: 2_200_000)
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"before"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"\#(hugePayload)"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"after"}]}}"# + "\n",
+            ".grok/agent-host/projects/sample/agent-transcripts/r2-oversized/r2-oversized.jsonl"
+        )
+        let oversized = try cli.parseTranscript(fileURL: oversizedMeta, range: nil)
+        XCTAssertTrue(oversized.truncated)
+        XCTAssertEqual(
+            oversized.totalMessageCount,
+            SessionSummary.unknownMessageCount,
+            "Budget/oversized-line truncation must report unknown totalMessageCount (-1)"
+        )
+    }
+
+    func testR2TruncatedTranscriptMarksCursorRequiresFullRefresh() async throws {
+        let meta = try card("r2-index-trunc", store: "agent-host")
+        let hugePayload = String(repeating: "z", count: 2_200_000)
+        _ = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"r2truncbegin"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"\#(hugePayload)"}]}}"# + "\n",
+            ".grok/agent-host/projects/sample/agent-transcripts/r2-index-trunc/r2-index-trunc.jsonl"
+        )
+        let store = try SessionIndexStore(url: home.appendingPathComponent("r2-index.sqlite"))
+        let service = SessionIndexService(
+            homeDirectory: home.path,
+            store: store,
+            registry: SessionProviderRegistry(adapters: [cli, desktop]),
+            bodyIndexing: { true }
+        )
+        await service.refreshIndex()
+        let cursor = try await store.fileCursor(pathHash: SessionIndexService.pathHash(meta.path))
+        XCTAssertEqual(
+            cursor?.requiresFullRefresh, true,
+            "Truncated transcript must be recorded as partial/requiring full refresh"
+        )
+        let secondFull = await service.refreshIndexFully()
+        XCTAssertEqual(
+            secondFull.changed, 1,
+            "A full refresh must revisit a truncated transcript instead of treating its fingerprint as complete"
+        )
+    }
+
+    func testR2DesktopFallbackToLegacyJSONLUsesBoundedPagingAndLimits() throws {
+        let id = "aabbccdd-0000-0000-0000-000000000092"
+        let meta = try card(id, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        var lines: [String] = []
+        for i in 0..<30 {
+            lines.append(#"{"role":"user","message":{"content":[{"type":"text","text":"legacy paged \#(i)"}]}}"#)
+        }
+        _ = try write(
+            lines.joined(separator: "\n") + "\n",
+            ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl"
+        )
+        let page = try desktop.parseTranscript(fileURL: meta, range: 0..<2)
+        XCTAssertEqual(page.messages.map(\.text), ["legacy paged 0", "legacy paged 1"])
+        XCTAssertTrue(page.truncated)
+        XCTAssertEqual(
+            page.totalMessageCount,
+            SessionSummary.unknownMessageCount,
+            "Desktop card fallback to legacy JSONL must use bounded early-stop paging"
+        )
+    }
+
+    // MARK: - R3: Content-verified migration & 3-way coexistence
+
+    func testR3ContentVerifiedMigrationRulesAndThreeWayCoexistence() throws {
+        // (a) Both SQLite + JSONL + migrated host card with matching host body -> all 3 rows kept!
+        let dualID = "aabbccdd-0000-0000-0000-000000000093"
+        let dualBlob = CursorStoreFixture.BlobID(seed: 93)
+        let dualStore = try CursorStoreFixture.write(
+            home: home,
+            agentID: dualID,
+            card: ["agentId": dualID, "latestRootBlobId": dualBlob.hex],
+            blobs: [.init(id: dualBlob, message: CursorStoreFixture.assistantMessage("dual answer"))]
+        )
+        let dualJSONL = try write(
+            #"{"role":"assistant","message":{"content":[{"type":"text","text":"dual answer"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(dualID)/\(dualID).jsonl"
+        )
+        let dualMeta = try card(dualID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        _ = try body(dualID, store: "agent-host-daemon", reply: "dual answer")
+
+        // (b) Migrated host card WITHOUT host body -> both legacy and host kept.
+        let noBodyID = "aabbccdd-0000-0000-0000-000000000094"
+        let noBodyLegacy = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"q1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(noBodyID)/\(noBodyID).jsonl"
+        )
+        let noBodyMeta = try card(noBodyID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+
+        // (c) Host body covers legacy content even when legacy mtime is NEWER than host body -> host replaces legacy.
+        let coveredID = "aabbccdd-0000-0000-0000-000000000095"
+        let coveredLegacy = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"covered q"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"covered a"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(coveredID)/\(coveredID).jsonl"
+        )
+        let coveredMeta = try card(coveredID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        let coveredHostBody = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"covered q"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"covered a"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"follow up"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(coveredID)/\(coveredID).jsonl"
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(120)],
+            ofItemAtPath: coveredLegacy.path
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-120)],
+            ofItemAtPath: coveredHostBody.path
+        )
+
+        // (d) Host body does NOT cover legacy's last user/assistant even when host mtime is NEWER -> both kept.
+        let uncoveredID = "aabbccdd-0000-0000-0000-000000000096"
+        let uncoveredLegacy = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a2"}]}}"# + "\n",
+            ".cursor/projects/example/agent-transcripts/\(uncoveredID)/\(uncoveredID).jsonl"
+        )
+        let uncoveredMeta = try card(uncoveredID, store: "agent-host-daemon", overrides: [
+            "origin": "migrated-from-renderer-cas"
+        ])
+        let uncoveredHostBody = try write(
+            #"{"role":"user","message":{"content":[{"type":"text","text":"u1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a1"}]}}"# + "\n"
+                + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a2"}]}}"# + "\n"
+                + #"{"role":"user","message":{"content":[{"type":"text","text":"u2"}]}}"# + "\n",
+            ".grok/agent-host-daemon/projects/sample/agent-transcripts/\(uncoveredID)/\(uncoveredID).jsonl"
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-120)],
+            ofItemAtPath: uncoveredLegacy.path
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(120)],
+            ofItemAtPath: uncoveredHostBody.path
+        )
+
+        let discovered = desktop.discoverSessionFiles(homeDirectory: home.path)
+        let discoveredPaths = Set(discovered.map(SessionPathGuard.pathComponents))
+
+        // (a) All 3 rows present!
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(dualStore)))
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(dualJSONL)))
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(dualMeta)))
+
+        // (b) Both rows present when no host body.
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(noBodyLegacy)))
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(noBodyMeta)))
+
+        // (c) Covered -> legacy suppressed, host kept (regardless of mtime).
+        XCTAssertFalse(discoveredPaths.contains(SessionPathGuard.pathComponents(coveredLegacy)))
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(coveredMeta)))
+
+        // (d) Wrong order -> unverified -> both kept (regardless of mtime).
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(uncoveredLegacy)))
+        XCTAssertTrue(discoveredPaths.contains(SessionPathGuard.pathComponents(uncoveredMeta)))
+    }
+
+    // MARK: - R4: Reuse scan maps in migration pruning & candidate refresh
+
+    func testR4DiscoveryTruncationFlagAndStreamingCap() throws {
+        for i in 0..<4 {
+            _ = try card("cap-sess-\(i)", store: "agent-host")
+            _ = try write(
+                #"{"role":"user","message":{"content":[{"type":"text","text":"hi \#(i)"}]}}"# + "\n",
+                ".grok/agent-host/projects/proj-\(i)/agent-transcripts/cap-sess-\(i)/cap-sess-\(i).jsonl"
+            )
+        }
+        let sessionCap = GrokHostSessionReader.discover(home: home, store: .cli, maxSessions: 2)
+        XCTAssertEqual(sessionCap.files.count, 2)
+        XCTAssertTrue(sessionCap.truncated, "Hitting maxSessions must set truncated = true")
+
+        let sessionNoCap = GrokHostSessionReader.discover(home: home, store: .cli, maxSessions: 10)
+        XCTAssertEqual(sessionNoCap.files.count, 4)
+        XCTAssertFalse(sessionNoCap.truncated)
+
+        let projectCapMap = GrokHostSessionReader.buildTranscriptMap(home: home, store: .cli, maxProjects: 2, maxSessions: 10)
+        XCTAssertTrue(projectCapMap.truncated, "Hitting maxProjects must set TranscriptMap.truncated = true")
+
+        let transcriptSessionCapMap = GrokHostSessionReader.buildTranscriptMap(home: home, store: .cli, maxProjects: 10, maxSessions: 2)
+        XCTAssertTrue(transcriptSessionCapMap.truncated, "Hitting maxSessions in transcript map must set truncated = true")
+
+        let cursorDiscovered = desktop.discoverSessionFiles(
+            homeDirectory: home.path,
+            transcriptMap: projectCapMap,
+            maxProjects: 10,
+            maxSessions: 10
+        )
+        XCTAssertTrue(cursorDiscovered.truncated, "Truncated transcript map must propagate to discovery result")
+    }
+
+    func testR4ScaleMigrationPruningAndCandidateRefreshReuseScanMaps() async throws {
+        let projectCount = 20
+        let migratedCount = 100
+        let fm = FileManager.default
+
+        let desktopProjects = home.appendingPathComponent(".grok/agent-host-daemon/projects", isDirectory: true)
+        for p in 0..<projectCount {
+            try fm.createDirectory(
+                at: desktopProjects.appendingPathComponent("proj-\(p)/agent-transcripts", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+
+        // Index 100 legacy JSONL Cursor sessions first.
+        var migratedIDs: [String] = []
+        for i in 0..<migratedCount {
+            let id = String(format: "aabbccdd-0000-0000-0000-%012d", i + 1)
+            migratedIDs.append(id)
+            _ = try write(
+                #"{"role":"user","message":{"content":[{"type":"text","text":"q-\#(i)"}]}}"# + "\n"
+                    + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a-\#(i)"}]}}"# + "\n",
+                ".cursor/projects/legacy-proj/agent-transcripts/\(id)/\(id).jsonl"
+            )
+        }
+
+        let service = try index()
+        await service.refreshIndex()
+        let beforeCount = try await service.allSummaries().count
+        XCTAssertEqual(beforeCount, migratedCount)
+
+        // Now add migrated desktop host cards + matching host bodies.
+        var candidates: [SessionIndexCandidate] = []
+        for (i, id) in migratedIDs.enumerated() {
+            let meta = try card(id, store: "agent-host-daemon", overrides: [
+                "origin": "migrated-from-renderer-cas"
+            ])
+            candidates.append(SessionIndexCandidate(provider: .cursor, url: meta))
+            let p = i % projectCount
+            _ = try write(
+                #"{"role":"user","message":{"content":[{"type":"text","text":"q-\#(i)"}]}}"# + "\n"
+                    + #"{"role":"assistant","message":{"content":[{"type":"text","text":"a-\#(i)"}]}}"# + "\n",
+                ".grok/agent-host-daemon/projects/proj-\(p)/agent-transcripts/\(id)/\(id).jsonl"
+            )
+        }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            var current: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+
+        // Path 1: Migration pruning during full refresh must reuse the round's scan map.
+        // Expected enumerations: 1 (sessions/) + 1 (projects/) + 20 (agent-transcripts/) = 22.
+        // Without reuse, pruning 100 rows would re-enumerate >300 times.
+        let pruneEnumerations = Counter()
+        let pruneRefresh = await GrokHostSessionReader.withDirectoryEnumerationObserver({ pruneEnumerations.increment() }) {
+            await service.refreshIndexFully()
+        }
+        XCTAssertEqual(pruneRefresh.pruned, migratedCount)
+        XCTAssertFalse(pruneRefresh.discoveryTruncated)
+        XCTAssertLessThan(
+            pruneEnumerations.current, 60,
+            "Migration pruning must reuse the round's scan map instead of re-enumerating per pruned row (got \(pruneEnumerations.current))"
+        )
+
+        // Path 2: Candidate refresh must build host transcript map once per batch, not once per candidate.
+        // Expected enumerations: 1 (projects/) + 20 (agent-transcripts/) = 21.
+        // Without reuse, 100 candidates would re-enumerate >=100 times.
+        let candidateEnumerations = Counter()
+        let budget = SessionIndexRefreshBudget(maxFiles: 200, maxBytes: 64 * 1024 * 1024, maxFileBytes: 4 * 1024 * 1024, maxChecked: 200)
+        _ = await GrokHostSessionReader.withDirectoryEnumerationObserver({ candidateEnumerations.increment() }) {
+            await service.refreshIndexCandidates(candidates, budget: budget)
+        }
+        XCTAssertLessThan(
+            candidateEnumerations.current, 60,
+            "Candidate refresh must reuse one scan map per batch (got \(candidateEnumerations.current))"
+        )
     }
 
     // MARK: - Synthetic stores

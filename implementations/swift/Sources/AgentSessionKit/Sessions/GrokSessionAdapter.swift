@@ -27,10 +27,16 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     }
 
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
+        discoverSessionFilesWithStatus(homeDirectory: homeDirectory).files
+    }
+
+    public func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
         let home = URL(fileURLWithPath: homeDirectory)
-        return legacyRoots(home: home).flatMap { root in
+        let legacy = legacyRoots(home: home).flatMap { root in
             SessionParsing.collectFiles(under: root) { $0.lastPathComponent == Self.summaryFileName }
-        } + GrokHostSessionReader.discover(home: home, store: .cli)
+        }
+        let host = GrokHostSessionReader.discover(home: home, store: .cli)
+        return SessionDiscoveryResult(files: legacy + host.files, truncated: host.truncated)
     }
 
     static let summaryFileName = "summary.json"

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Metadata and main JSONL exports written by both Grok Build hosts.
@@ -25,6 +26,16 @@ enum GrokHostSessionReader {
         var migrated: Bool { origin == "migrated-from-renderer-cas" }
     }
 
+    struct DiscoveryResult: Sendable {
+        let files: [URL]
+        let truncated: Bool
+    }
+
+    struct BoundedDirectoryList: Sendable {
+        let names: [String]
+        let truncated: Bool
+    }
+
     /// One-pass mapping from session id to its unique transcript export under
     /// `~/.grok/<store>/projects/*/agent-transcripts/<id>/<id>.jsonl`.
     struct TranscriptMap: Sendable {
@@ -34,11 +45,13 @@ enum GrokHostSessionReader {
         }
 
         private let entries: [String: Entry]
+        let truncated: Bool
 
-        static let empty = TranscriptMap(entries: [:])
+        static let empty = TranscriptMap(entries: [:], truncated: false)
 
-        fileprivate init(entries: [String: Entry]) {
+        fileprivate init(entries: [String: Entry], truncated: Bool) {
             self.entries = entries
+            self.truncated = truncated
         }
 
         func url(forSessionID id: String) -> URL? {
@@ -53,13 +66,15 @@ enum GrokHostSessionReader {
         }
     }
 
-    /// Per-round scan snapshot shared across discovery and fingerprinting so
-    /// a refresh enumerates project directories once instead of once per
-    /// session.
+    /// Per-round scan snapshot shared across discovery, fingerprinting,
+    /// candidate refresh, and migration pruning so a refresh enumerates
+    /// project directories once instead of once per session.
     struct ScanContext: Sendable {
         let cliTranscripts: TranscriptMap
         let desktopTranscripts: TranscriptMap
-        let desktopMigratedLegacy: [String: URL]
+        let desktopFallbackLegacy: [String: URL]
+        let desktopMigrationReplacements: [[String]: URL]
+        let discoveryTruncated: Bool
     }
 
     static let activeVariant = "grok-host:active"
@@ -98,43 +113,76 @@ enum GrokHostSessionReader {
         observer?()
     }
 
-    static func discover(home: URL, store: Store) -> [URL] {
-        guard let root = store.sessionsRoot(home: home) else { return [] }
-        var out: [URL] = []
-        for entry in directories(in: root) {
-            guard let file = SessionPathGuard.resolve(root, [entry, metadataName]) else { continue }
-            out.append(file)
-            if out.count >= maxSessions { break }
+    static func discover(
+        home: URL,
+        store: Store,
+        maxSessions: Int = maxSessions
+    ) -> DiscoveryResult {
+        guard maxSessions > 0, let root = store.sessionsRoot(home: home),
+              SessionParsing.isRealDirectory(root)
+        else { return DiscoveryResult(files: [], truncated: false) }
+        recordDirectoryEnumeration()
+        guard let dir = opendir(root.path) else {
+            return DiscoveryResult(files: [], truncated: false)
         }
-        return out
+        defer { closedir(dir) }
+
+        var out: [URL] = []
+        var truncated = false
+        while let entry = readdir(dir) {
+            guard let name = directoryEntryName(entry), !name.hasPrefix(".") else { continue }
+            guard let file = SessionPathGuard.resolve(root, [name, metadataName]) else { continue }
+            if out.count >= maxSessions {
+                truncated = true
+                break
+            }
+            out.append(file)
+        }
+        out.sort { $0.path < $1.path }
+        return DiscoveryResult(files: out, truncated: truncated)
     }
 
-    static func buildTranscriptMap(home: URL, store: Store) -> TranscriptMap {
-        guard let projects = SessionPathGuard.resolve(
-            home, [".grok", store.rawValue, "projects"], leaf: .directory
-        ) else { return .empty }
+    static func buildTranscriptMap(
+        home: URL,
+        store: Store,
+        maxProjects: Int = maxProjects,
+        maxSessions: Int = maxSessions
+    ) -> TranscriptMap {
+        guard maxProjects > 0, maxSessions > 0,
+              let projects = SessionPathGuard.resolve(
+                  home, [".grok", store.rawValue, "projects"], leaf: .directory
+              )
+        else { return .empty }
+        let projectList = directories(in: projects, limit: maxProjects)
         var entries: [String: TranscriptMap.Entry] = [:]
         var seen = 0
-        for project in directories(in: projects).prefix(maxProjects) {
+        var truncated = projectList.truncated
+        for project in projectList.names {
             guard let transcriptsDir = SessionPathGuard.resolve(
                 projects, [project, "agent-transcripts"], leaf: .directory
             ) else { continue }
-            for id in directories(in: transcriptsDir) {
+            guard SessionParsing.isRealDirectory(transcriptsDir) else { continue }
+            recordDirectoryEnumeration()
+            guard let dir = opendir(transcriptsDir.path) else { continue }
+            defer { closedir(dir) }
+            while let entry = readdir(dir) {
+                guard let id = directoryEntryName(entry), !id.hasPrefix(".") else { continue }
                 guard let file = SessionPathGuard.resolve(
                     transcriptsDir, [id, id + ".jsonl"]
                 ) else { continue }
+                if seen >= maxSessions {
+                    truncated = true
+                    return TranscriptMap(entries: entries, truncated: true)
+                }
                 if entries[id] != nil {
                     entries[id] = .ambiguous
                 } else {
                     entries[id] = .unique(file)
                 }
                 seen += 1
-                if seen >= maxSessions {
-                    return TranscriptMap(entries: entries)
-                }
             }
         }
-        return TranscriptMap(entries: entries)
+        return TranscriptMap(entries: entries, truncated: truncated)
     }
 
     static func store(of url: URL) -> Store? {
@@ -172,6 +220,21 @@ enum GrokHostSessionReader {
         return card
     }
 
+    /// True only when `url` is a readable host `meta.json` card whose decoded
+    /// `sessionId` explicitly disagrees with its parent directory name.
+    static func hasConfirmedSessionIDMismatch(at url: URL) -> Bool {
+        guard isMetadataFile(url), let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxMetadataBytes + 1),
+              !data.isEmpty, data.count <= maxMetadataBytes,
+              let card = try? JSONDecoder().decode(Card.self, from: data),
+              card.schemaVersion == 1, !card.origin.isEmpty, !card.latestRootBlobIdHex.isEmpty
+        else { return false }
+        return card.sessionId != url.deletingLastPathComponent().lastPathComponent
+    }
+
     static func summary(at url: URL, provider: SessionProvider, body: URL?) throws -> SessionSummary {
         let card = try card(at: url)
         let created = Date(timeIntervalSince1970: Double(card.createdAtMs) / 1_000)
@@ -200,7 +263,7 @@ enum GrokHostSessionReader {
         ) else { return nil }
         let id = metadata.deletingLastPathComponent().lastPathComponent
         var match: URL?
-        for project in directories(in: projects).prefix(maxProjects) {
+        for project in directories(in: projects, limit: maxProjects).names {
             guard let file = SessionPathGuard.resolve(
                 projects, [project, "agent-transcripts", id, id + ".jsonl"]
             ) else { continue }
@@ -251,11 +314,41 @@ enum GrokHostSessionReader {
         return card.size + bodySize
     }
 
-    static func directories(in root: URL) -> [String] {
-        guard SessionParsing.isRealDirectory(root) else { return [] }
+    /// Streams direct child directory names via `opendir`/`readdir`, stopping
+    /// once `limit` real (non-hidden, non-symlink) child directories are
+    /// collected (plus one lookahead to detect truncation), then sorts only
+    /// the collected subset.
+    static func directories(in root: URL, limit: Int = Int.max) -> BoundedDirectoryList {
+        guard limit > 0, SessionParsing.isRealDirectory(root) else {
+            return BoundedDirectoryList(names: [], truncated: false)
+        }
         recordDirectoryEnumeration()
-        return ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
-            .filter { !$0.hasPrefix(".") && SessionPathGuard.resolve(root, [$0], leaf: .directory) != nil }
-            .sorted()
+        guard let dir = opendir(root.path) else {
+            return BoundedDirectoryList(names: [], truncated: false)
+        }
+        defer { closedir(dir) }
+
+        var names: [String] = []
+        var truncated = false
+        while let entry = readdir(dir) {
+            guard let name = directoryEntryName(entry), !name.hasPrefix(".") else { continue }
+            guard SessionPathGuard.resolve(root, [name], leaf: .directory) != nil else { continue }
+            if names.count >= limit {
+                truncated = true
+                break
+            }
+            names.append(name)
+        }
+        names.sort()
+        return BoundedDirectoryList(names: names, truncated: truncated)
+    }
+
+    static func directoryEntryName(_ entry: UnsafeMutablePointer<dirent>) -> String? {
+        let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
+                String(cString: $0)
+            }
+        }
+        return name.isEmpty ? nil : name
     }
 }

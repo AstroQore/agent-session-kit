@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Cursor's agent transcripts: where every agent conversation lands since
@@ -65,35 +66,71 @@ public enum CursorAgentTranscript {
     /// Every `<project>/agent-transcripts/<id>/<id>.jsonl` under
     /// `projectsRoot`, without following a link at any level.
     static func discover(projectsRoot: URL) -> [URL] {
-        var out: [URL] = []
-        for project in directories(in: projectsRoot).prefix(maxProjects) {
-            let transcripts = project.appendingPathComponent(transcriptsDirectoryName, isDirectory: true)
-            for agent in directories(in: transcripts) {
-                let file = agent.appendingPathComponent(agent.lastPathComponent + ".jsonl")
-                guard SessionParsing.isRealDirectory(agent), isRegularFile(file) else { continue }
-                out.append(file)
-                if out.count >= maxTranscripts { return out.sorted { $0.path < $1.path } }
-            }
-        }
-        return out.sorted { $0.path < $1.path }
+        discoverWithStatus(projectsRoot: projectsRoot).files
     }
 
-    /// Non-hidden, non-symlinked child directories, sorted.
-    private static func directories(in url: URL) -> [URL] {
+    /// Streaming discovery that stops as soon as `maxProjects` or
+    /// `maxTranscripts` is reached, reporting `truncated` when any cap was hit.
+    static func discoverWithStatus(
+        projectsRoot: URL,
+        maxProjects: Int = maxProjects,
+        maxTranscripts: Int = maxTranscripts
+    ) -> (files: [URL], truncated: Bool) {
+        guard maxProjects > 0, maxTranscripts > 0 else { return ([], false) }
+        let projectDirs = directories(in: projectsRoot, limit: maxProjects)
+        var out: [URL] = []
+        var truncated = projectDirs.truncated
+        for project in projectDirs.urls {
+            let transcripts = project.appendingPathComponent(transcriptsDirectoryName, isDirectory: true)
+            guard SessionParsing.isRealDirectory(transcripts),
+                  let dir = opendir(transcripts.path)
+            else { continue }
+            defer { closedir(dir) }
+            while let entry = readdir(dir) {
+                guard let name = GrokHostSessionReader.directoryEntryName(entry),
+                      !name.hasPrefix(".")
+                else { continue }
+                let agent = transcripts.appendingPathComponent(name, isDirectory: true)
+                let file = agent.appendingPathComponent(name + ".jsonl")
+                guard SessionParsing.isRealDirectory(agent), isRegularFile(file) else { continue }
+                if out.count >= maxTranscripts {
+                    truncated = true
+                    out.sort { $0.path < $1.path }
+                    return (out, true)
+                }
+                out.append(file)
+            }
+        }
+        out.sort { $0.path < $1.path }
+        return (out, truncated)
+    }
+
+    /// Non-hidden, non-symlinked child directories, streamed up to `limit`
+    /// and sorted after applying the cap.
+    private static func directories(in url: URL, limit: Int) -> (urls: [URL], truncated: Bool) {
         // The directory being listed must not be a link either: a linked
         // `agent-transcripts` (or project, or session) directory would
         // otherwise be followed out of the store.
-        guard SessionParsing.isRealDirectory(url) else { return [] }
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        return children.filter { child in
-            let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            return values?.isSymbolicLink == false && values?.isDirectory == true
+        guard limit > 0, SessionParsing.isRealDirectory(url),
+              let dir = opendir(url.path)
+        else { return ([], false) }
+        defer { closedir(dir) }
+        var urls: [URL] = []
+        var truncated = false
+        while let entry = readdir(dir) {
+            guard let name = GrokHostSessionReader.directoryEntryName(entry),
+                  !name.hasPrefix(".")
+            else { continue }
+            let child = url.appendingPathComponent(name, isDirectory: true)
+            guard SessionParsing.isRealDirectory(child) else { continue }
+            if urls.count >= limit {
+                truncated = true
+                break
+            }
+            urls.append(child)
         }
-        .sorted { $0.path < $1.path }
+        urls.sort { $0.path < $1.path }
+        return (urls, truncated)
     }
 
     /// A regular file reached without a link at any level from
@@ -350,18 +387,43 @@ public enum CursorAgentTranscript {
         guard GrokHostSessionReader.isTranscriptFile(fileURL) else {
             throw SessionParseError.unreadable(fileURL.lastPathComponent)
         }
-        return try readBoundedHostTranscript(
+        return try readBoundedTranscript(
             fileURL: fileURL,
             range: range,
+            hostExport: true,
             maxBytes: maxBytes,
             maxLines: maxLines,
             maxLineBytes: maxLineBytes
         )
     }
 
-    private static func readBoundedHostTranscript(
+    /// Legacy Cursor JSONL read through the same bounded scan and early-stop
+    /// paging used for host exports (used when a desktop host card falls back
+    /// to a legacy JSONL or verifies migration coverage).
+    static func boundedLegacyTranscript(
         fileURL: URL,
         range: Range<Int>?,
+        maxBytes: Int64 = maxHostTranscriptBytes,
+        maxLines: Int = maxHostTranscriptLines,
+        maxLineBytes: Int = maxHostTranscriptLineBytes
+    ) throws -> TranscriptDocument {
+        guard isTranscript(fileURL), isRegularFile(fileURL) else {
+            throw SessionParseError.unreadable(fileURL.lastPathComponent)
+        }
+        return try readBoundedTranscript(
+            fileURL: fileURL,
+            range: range,
+            hostExport: false,
+            maxBytes: maxBytes,
+            maxLines: maxLines,
+            maxLineBytes: maxLineBytes
+        )
+    }
+
+    private static func readBoundedTranscript(
+        fileURL: URL,
+        range: Range<Int>?,
+        hostExport: Bool,
         maxBytes: Int64,
         maxLines: Int,
         maxLineBytes: Int
@@ -400,7 +462,7 @@ public enum CursorAgentTranscript {
             }
             linesRead += 1
             guard let object = SessionParsing.json(line) else { return true }
-            if object["type"] != nil || object["status"] != nil || object["error"] != nil { return true }
+            if hostExport, object["type"] != nil || object["status"] != nil || object["error"] != nil { return true }
             switch SessionParsing.string(object["role"]) {
             case "user":
                 let raw = text(of: object)
@@ -412,7 +474,7 @@ public enum CursorAgentTranscript {
                     append(.user, SessionParsing.string(body), stamp)
                 }
             case "assistant":
-                if let message = object["message"] as? [String: Any],
+                if hostExport, let message = object["message"] as? [String: Any],
                    let text = SessionParsing.string(message["content"]) {
                     append(.assistant, text)
                 } else {
@@ -431,16 +493,20 @@ public enum CursorAgentTranscript {
                     if !prose.isEmpty { append(.assistant, prose.joined(separator: "\n")) }
                 }
             default:
-                break
+                if !hostExport, SessionParsing.string(object["type"]) == "turn_ended",
+                   let error = SessionParsing.string(object["error"]) {
+                    append(.system, "Turn ended with an error: \(SessionParsing.truncate(error, limit: maxToolInputCharacters))")
+                }
             }
             return !stoppedForRange
         }
         guard scan.opened else { throw SessionParseError.unreadable(fileURL.lastPathComponent) }
         let hitBudget = !scan.reachedEnd || scan.oversizedLines > 0 || hitLineLimit
-        let truncated = hitBudget || stoppedForRange || (range != nil && messages.count != seenMessages)
+        let unknownTotal = hitBudget || stoppedForRange
+        let truncated = unknownTotal || (range != nil && messages.count != seenMessages)
         return TranscriptDocument(
             messages: messages,
-            totalMessageCount: seenMessages,
+            totalMessageCount: unknownTotal ? SessionSummary.unknownMessageCount : seenMessages,
             truncated: truncated
         )
     }
