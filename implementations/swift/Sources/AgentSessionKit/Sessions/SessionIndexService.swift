@@ -136,7 +136,7 @@ public actor SessionIndexService {
                 return false
             }
             physical = file
-            let components = SessionIndexService.pathComponents(physical)
+            let components = SessionPathGuard.pathComponents(physical)
             guard rootPaths.contains(where: {
                 components.count > $0.count && components.starts(with: $0)
             }) else { return false }
@@ -303,7 +303,7 @@ public actor SessionIndexService {
                 return candidates[start..<end].map { candidate -> Source? in
                     guard let adapter = registry.adapter(for: candidate.provider) else { return nil }
                     let paths = roots[candidate.provider] ?? adapter.roots(homeDirectory: home)
-                        .map(Self.pathComponents)
+                        .map(SessionPathGuard.pathComponents)
                     roots[candidate.provider] = paths
                     return Source(adapter: adapter, url: candidate.url, rootPaths: paths)
                 }
@@ -357,7 +357,7 @@ public actor SessionIndexService {
         }
         do {
             result.pruned = try await store.pruneConfirmedMissing(
-                existingPathHashes: seen, providers: Set(registry.providers)
+                existingPathHashes: seen, providers: Set(registry.providers), homeDirectory: homeDirectory
             )
             result.completedDiscovery = true
             round = nil
@@ -450,7 +450,7 @@ public actor SessionIndexService {
         var sources: [(source: Source, mtime: Int64)] = []
         for adapter in registry.adapters {
             guard !Task.isCancelled else { break }
-            let roots = adapter.roots(homeDirectory: home).map(Self.pathComponents)
+            let roots = adapter.roots(homeDirectory: home).map(SessionPathGuard.pathComponents)
             for url in adapter.discoverSessionFiles(homeDirectory: home) {
                 guard !Task.isCancelled else { break }
                 // Virtual locators retain their adapter's existing order.
@@ -727,6 +727,10 @@ public actor SessionIndexService {
         }
         guard sourceIsRegularFile(source),
               let physical = SessionChangeFingerprint.file(at: source.url) else { return nil }
+        if (source.adapter.provider == .grok || source.adapter.provider == .cursor),
+           GrokHostSessionReader.store(of: source.url) != nil {
+            return source.adapter.changeFingerprint(fileURL: source.url)?.size
+        }
         switch source.adapter.provider {
         case .grok:
             let history = source.url.deletingLastPathComponent()
@@ -750,16 +754,6 @@ public actor SessionIndexService {
         } onCancel: {
             task.cancel()
         }
-    }
-
-    private static func pathComponents(_ url: URL) -> [String] {
-        var components = url.standardizedFileURL.pathComponents
-        // Darwin's standard top-level aliases are trusted platform paths.
-        // Do not resolve a link within a provider's or a user's directory.
-        if components.count > 1, ["var", "tmp", "etc"].contains(components[1]) {
-            components.insert("private", at: 1)
-        }
-        return components
     }
 
     static func pathHash(_ path: String) -> String {

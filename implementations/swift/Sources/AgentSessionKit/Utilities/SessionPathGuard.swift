@@ -79,6 +79,15 @@ public enum SessionPathGuard {
         return out
     }
 
+    /// Normalize Darwin's top-level aliases without resolving links inside a store.
+    static func pathComponents(_ url: URL) -> [String] {
+        var components = url.standardizedFileURL.pathComponents
+        if components.count > 1, ["var", "tmp", "etc"].contains(components[1]) {
+            components.insert("private", at: 1)
+        }
+        return components
+    }
+
     private static func isRealDirectory(_ path: String) -> Bool {
         var info = stat()
         return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR

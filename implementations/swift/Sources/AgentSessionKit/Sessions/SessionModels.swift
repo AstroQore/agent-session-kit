@@ -140,6 +140,16 @@ public struct SessionSummary: Identifiable, Hashable, Codable, Sendable {
 
     public var id: String { "\(provider.rawValue):\(sessionID):\(sourcePath)" }
 
+    /// The archive flag recorded by a Grok Build host card. Older stores
+    /// whose summaries do not carry an explicit flag return nil.
+    public var isArchived: Bool? {
+        switch providerVariant {
+        case GrokHostSessionReader.activeVariant: return false
+        case GrokHostSessionReader.archivedVariant: return true
+        default: return nil
+        }
+    }
+
     public var hasKnownMessageCount: Bool { messageCount >= 0 }
 
     /// The harness to label this row with. Falls back to the provider's

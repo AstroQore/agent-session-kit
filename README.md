@@ -106,8 +106,8 @@ directory it should read.
 | Claude Cowork | `~/Library/Application Support/Claude/local-agent-mode-sessions/**/.claude/projects` | ✅ | ✅ | ❌ Claude.app's container |
 | Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` | ✅ | ⚠️ newer vintages only | ✅ |
 | AntiGravity | `~/.gemini/antigravity{,-cli,-ide}/conversations/*.db` | ✅ | ✅ | ❌ live WAL handles |
-| Grok Build | `~/.grok/sessions/**`, `~/.grok/archived_sessions` | ✅ | ✅ | ✅ |
-| Cursor | `~/.cursor/chats/**/store.db`; since 2026-10 `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` | ✅ | ⚠️ stores only, when a turn recorded one; transcripts record none | ❌ store stays open |
+| Grok Build | `~/.grok/sessions/**`, `~/.grok/archived_sessions`, `~/.grok/agent-host/sessions/*/meta.json` | ✅ cards and available transcripts | ⚠️ legacy logs only | ✅ legacy stores only |
+| Cursor | `~/.cursor/chats/**/store.db`; since 2026-10 `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`; Grok Build desktop cards in `~/.grok/agent-host-daemon/sessions/*/meta.json` | ✅ cards and available transcripts | ⚠️ stores only, when a turn recorded one; transcripts record none | ❌ store stays open |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence` | ✅ | ❌ the run happens server-side | ❌ a cloud cache |
 | Muse Code | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl` | ✅ | ✅ | ❌ the CLI indexes and locks it |
 | Devin | `~/.local/share/devin/cli/sessions.db` — one database, a row per session | ✅ | ✅ | ❌ rows in a live database |

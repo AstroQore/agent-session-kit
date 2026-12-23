@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The Swift reader lists and indexes unified Grok Build CLI and desktop sessions
+from their host metadata and main JSONL exports. Desktop cards with verified
+migration lineage replace their matching legacy Cursor row, with legacy
+transcript fallback when the host export is missing. Host cards can expose an
+explicit archive flag through `SessionSummary.isArchived`.
+
 ## [0.16.1] - 2026-12-22
 
 The `0.16.0` tag was pushed onto the 0.15.0 commit by mistake and never

@@ -570,14 +570,15 @@ public actor SessionIndexStore {
     /// Independently confirm absence before deleting any undiscovered row.
     func pruneConfirmedMissing(
         existingPathHashes: Set<String>,
-        providers: Set<SessionProvider>
+        providers: Set<SessionProvider>,
+        homeDirectory: String
     ) async throws -> Int {
         let candidates = try staleFiles(excluding: existingPathHashes).filter {
             $0.provider.map(providers.contains) == true
         }
         guard !candidates.isEmpty else { return 0 }
         let verification = Task.detached(priority: Task.currentPriority) {
-            Self.confirmMissing(candidates)
+            Self.confirmMissing(candidates, home: URL(fileURLWithPath: homeDirectory))
         }
         let confirmed = await withTaskCancellationHandler {
             await verification.value
@@ -585,7 +586,7 @@ public actor SessionIndexStore {
             verification.cancel()
         }
         try Task.checkCancellation()
-        let deletable = try confirmed.filter { file in
+        var deletable = try confirmed.missing.filter { file in
             guard file.provider == .codex, file.path.hasSuffix(".jsonl") else { return true }
             let alternate = file.path + ".zst"
             let hash = SessionIndexService.pathHash(alternate)
@@ -593,6 +594,12 @@ public actor SessionIndexStore {
             // The original disappeared as Codex archived it. Keep the
             // existing index until the replacement has a usable row.
             return try fileCursor(pathHash: hash)?.sessionRow != nil
+        }
+        for (file, replacement) in confirmed.migrations {
+            let hash = SessionIndexService.pathHash(replacement.path)
+            if existingPathHashes.contains(hash), try fileCursor(pathHash: hash)?.sessionRow != nil {
+                deletable.append(file)
+            }
         }
         return try prune(deletable, checkingCursors: true)
     }
@@ -625,11 +632,14 @@ public actor SessionIndexStore {
         return stale
     }
 
-    private static func confirmMissing(_ candidates: [StaleFile]) -> [StaleFile] {
+    private static func confirmMissing(
+        _ candidates: [StaleFile], home: URL
+    ) -> (missing: [StaleFile], migrations: [(StaleFile, URL)]) {
         var confirmed: [StaleFile] = []
+        var migrations: [(StaleFile, URL)] = []
         var databaseRows: [DatabaseKey: [(file: StaleFile, id: String)]] = [:]
         for file in candidates {
-            guard !Task.isCancelled else { return [] }
+            guard !Task.isCancelled else { return ([], []) }
             if let provider = file.provider,
                SessionStoreLocator.isDatabaseBacked(provider)
                 || SessionStoreLocator.isRowLocator(provider: provider, url: URL(fileURLWithPath: file.path)) {
@@ -645,11 +655,14 @@ public actor SessionIndexStore {
                 // store, a Claude sidecar file was mistaken for a session.
                 // Either way discovery will not hand it out again.
                 confirmed.append(file)
+            } else if file.provider == .cursor,
+                      let replacement = CursorSessionAdapter.migrationReplacement(for: URL(fileURLWithPath: file.path), home: home) {
+                migrations.append((file, replacement))
             }
         }
         for (key, allRows) in databaseRows {
             let database = key.database
-            guard !Task.isCancelled else { return [] }
+            guard !Task.isCancelled else { return ([], []) }
             // A row another source now stands for (a WorkBuddy log with the
             // same id) is pruned like a deleted one, as `isSuperseded` does
             // for files, so the session keeps one row in the index.
@@ -672,7 +685,7 @@ public actor SessionIndexStore {
                 confirmed.append(contentsOf: missing)
             }
         }
-        return confirmed
+        return (confirmed, migrations)
     }
 
     private struct DatabaseKey: Hashable {

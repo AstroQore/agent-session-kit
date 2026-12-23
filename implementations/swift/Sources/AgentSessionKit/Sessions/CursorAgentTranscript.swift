@@ -247,6 +247,21 @@ public enum CursorAgentTranscript {
         guard isTranscript(fileURL), isRegularFile(fileURL) else {
             throw SessionParseError.unreadable(fileURL.lastPathComponent)
         }
+        return try readTranscript(fileURL: fileURL, range: range, hostExport: false)
+    }
+
+    /// Host exports use the same role/message envelope. Status and error
+    /// rows are lifecycle records and contribute no conversation messages.
+    static func hostTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
+        guard GrokHostSessionReader.isTranscriptFile(fileURL) else {
+            throw SessionParseError.unreadable(fileURL.lastPathComponent)
+        }
+        return try readTranscript(fileURL: fileURL, range: range, hostExport: true)
+    }
+
+    private static func readTranscript(
+        fileURL: URL, range: Range<Int>?, hostExport: Bool
+    ) throws -> TranscriptDocument {
         var messages: [SessionMessage] = []
         func append(_ role: SessionRole, _ text: String?, _ timestamp: Date? = nil) {
             guard let text, !text.isEmpty else { return }
@@ -255,12 +270,18 @@ public enum CursorAgentTranscript {
 
         let completed = JSONLLineScanner.forEachLine(in: fileURL) { line in
             guard let object = SessionParsing.json(line) else { return }
+            if hostExport, object["type"] != nil || object["status"] != nil || object["error"] != nil { return }
             switch SessionParsing.string(object["role"]) {
             case "user":
                 let raw = text(of: object)
                 append(.user, SessionParsing.string(CursorPromptEnvelope.body(raw)),
                        CursorPromptEnvelope.timestamp(in: raw))
             case "assistant":
+                if hostExport, let message = object["message"] as? [String: Any],
+                   let text = SessionParsing.string(message["content"]) {
+                    append(.assistant, text)
+                    return
+                }
                 var prose: [String] = []
                 for part in parts(of: object) {
                     switch part["type"] as? String {
