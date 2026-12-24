@@ -128,7 +128,7 @@ enum GrokHostSessionReader {
         let desktopTranscripts: TranscriptMap
         let desktopFallbackLegacy: [String: URL]
         let desktopMigrationReplacements: [[String]: URL]
-        let discoveryTruncated: Bool
+        let desktopFallbackTruncated: Bool
     }
 
     static let activeVariant = "grok-host:active"

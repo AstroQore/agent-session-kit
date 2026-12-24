@@ -167,13 +167,13 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
         home: URL,
         transcriptMap: GrokHostSessionReader.TranscriptMap,
         maxProjects: Int = GrokHostSessionReader.maxProjects
-    ) -> [String: URL] {
-        guard !transcriptMap.truncated else { return [:] }
+    ) -> (files: [String: URL], truncated: Bool) {
+        guard !transcriptMap.truncated else { return ([:], false) }
         let needsFallback = metadataURLs.filter {
             GrokHostSessionReader.store(of: $0) == .desktop
                 && transcriptMap.lookup(forMetadata: $0) == .missing
         }
-        guard !needsFallback.isEmpty else { return [:] }
+        guard !needsFallback.isEmpty else { return ([:], false) }
         let wantedIDs = Set(needsFallback.map { $0.deletingLastPathComponent().lastPathComponent })
         var legacyByID: [String: [URL]] = [:]
         if let chats = SessionPathGuard.resolve(home, [".cursor", "chats"], leaf: .directory) {
@@ -187,7 +187,7 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
         }
         if let projects = SessionPathGuard.resolve(home, [".cursor", "projects"], leaf: .directory) {
             let projectList = GrokHostSessionReader.directories(in: projects, limit: maxProjects)
-            if projectList.truncated { return [:] }
+            if projectList.truncated { return ([:], true) }
             for project in projectList.names {
                 for id in wantedIDs {
                     if let transcript = SessionPathGuard.resolve(projects, [project, "agent-transcripts", id, id + ".jsonl"]) {
@@ -206,7 +206,7 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
                 out[meta.path] = candidate
             }
         }
-        return out
+        return (out, false)
     }
 
     static let storeFileName = "store.db"
@@ -320,9 +320,8 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     /// - host body readable in full within bounded limits (`!hostDoc.truncated`)
     /// - legacy body readable in full within bounded limits (non-empty `-wal`
     ///   prevents reading SQLite safely and yields unverified)
-    /// - every non-system message of the legacy transcript (by role and text,
-    ///   ignoring injected context lines classified as `.system`) appears in
-    ///   order as a subsequence of the host transcript's non-system messages.
+    /// - every legacy message except known injected context appears in order
+    ///   in the readable host transcript. At least one message must match.
     private static func verifyMigratedReplacementUncached(
         metadata: URL,
         candidate: URL,
@@ -379,13 +378,14 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
         _ host: [SessionMessage],
         coverLegacy legacy: [(role: SessionRole, text: String)]
     ) -> Bool {
-        let required = legacy.filter { $0.role != .system }
-        let hostFiltered = host.filter { $0.role != .system }
-        guard hostFiltered.count >= required.count else { return false }
+        let required = legacy.filter {
+            $0.role != .system || !CursorAgentTranscript.isPureInjectedContext($0.text)
+        }
+        guard !required.isEmpty, host.count >= required.count else { return false }
 
         var searchFrom = 0
         for item in required {
-            guard let found = hostFiltered[searchFrom...].firstIndex(where: {
+            guard let found = host[searchFrom...].firstIndex(where: {
                 $0.role == item.role && $0.text == item.text
             }) else {
                 return false

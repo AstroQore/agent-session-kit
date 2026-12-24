@@ -140,7 +140,8 @@ public actor SessionIndexService {
             self.hostContext = hostContext
         }
 
-        func changeFingerprint() -> SessionChangeFingerprint? {
+        func changeFingerprint(cardOnly: Bool) -> SessionChangeFingerprint? {
+            if cardOnly { return GrokHostSessionReader.fingerprint(metadata: url, body: nil) }
             if let hostContext {
                 if let grok = adapter as? GrokSessionAdapter {
                     return grok.changeFingerprint(fileURL: url, transcriptMap: hostContext.cliTranscripts)
@@ -204,28 +205,13 @@ public actor SessionIndexService {
             return GrokHostSessionReader.sourceSize(metadata: url, body: body)
         }
 
-        var isHostBodyUnknown: Bool {
-            guard let hostContext, let store = GrokHostSessionReader.store(of: url) else {
-                return false
-            }
-            switch store {
-            case .cli:
-                return hostContext.cliTranscripts.lookup(forMetadata: url) == .unknown
-            case .desktop:
-                return hostContext.desktopTranscripts.lookup(forMetadata: url) == .unknown
-            }
-        }
-
-        var isHostBodyScanIncomplete: Bool {
-            guard let hostContext, let store = GrokHostSessionReader.store(of: url) else {
-                return false
-            }
-            switch store {
-            case .cli:
-                return hostContext.cliTranscripts.lookup(forMetadata: url).isScanIncomplete
-            case .desktop:
-                return hostContext.desktopTranscripts.lookup(forMetadata: url).isScanIncomplete
-            }
+        var hostBodyLookup: GrokHostSessionReader.TranscriptMap.LookupResult? {
+            guard let hostContext, let store = GrokHostSessionReader.store(of: url) else { return nil }
+            let map = store == .cli ? hostContext.cliTranscripts : hostContext.desktopTranscripts
+            let lookup = map.lookup(forMetadata: url)
+            if lookup == .ambiguous && map.truncated { return .unknown }
+            if lookup == .missing && store == .desktop && hostContext.desktopFallbackTruncated { return .unknown }
+            return lookup
         }
 
         func canRead() -> Bool {
@@ -450,15 +436,15 @@ public actor SessionIndexService {
                         transcriptMap: desktopTranscripts,
                         maxProjects: limitsForHost.maxProjects
                     )
-                    : [:]
-                let truncated = cliTranscripts.truncated || desktopTranscripts.truncated
+                    : (files: [:], truncated: false)
+                let truncated = cliTranscripts.truncated || desktopTranscripts.truncated || desktopFallback.truncated
                 let hostContext: GrokHostSessionReader.ScanContext? = (hasCLIHost || !desktopHostURLs.isEmpty)
                     ? GrokHostSessionReader.ScanContext(
                         cliTranscripts: cliTranscripts,
                         desktopTranscripts: desktopTranscripts,
-                        desktopFallbackLegacy: desktopFallback,
+                        desktopFallbackLegacy: desktopFallback.files,
                         desktopMigrationReplacements: [:],
-                        discoveryTruncated: truncated
+                        desktopFallbackTruncated: desktopFallback.truncated
                     )
                     : nil
 
@@ -646,6 +632,7 @@ public actor SessionIndexService {
             : .empty
 
         var desktopFallbackLegacy: [String: URL] = [:]
+        var desktopFallbackTruncated = false
         var desktopMigrationReplacements: [[String]: URL] = [:]
         var discoveryTruncated = cliTranscripts.truncated || desktopTranscripts.truncated
         var discoveredByIndex: [[URL]] = []
@@ -663,6 +650,7 @@ public actor SessionIndexService {
                     maxSessions: hostScanLimits.maxSessions
                 )
                 desktopFallbackLegacy = discovered.fallbackLegacy
+                desktopFallbackTruncated = discovered.truncated
                 desktopMigrationReplacements = discovered.migrationReplacements
                 if discovered.truncated { discoveryTruncated = true }
                 discoveredByIndex.append(discovered.files)
@@ -686,7 +674,7 @@ public actor SessionIndexService {
             desktopTranscripts: desktopTranscripts,
             desktopFallbackLegacy: desktopFallbackLegacy,
             desktopMigrationReplacements: desktopMigrationReplacements,
-            discoveryTruncated: discoveryTruncated
+            desktopFallbackTruncated: desktopFallbackTruncated
         )
 
         var sources: [(source: Source, mtime: Int64)] = []
@@ -824,11 +812,22 @@ public actor SessionIndexService {
                 break
             }
 
-            guard let source,
-                  source.canRead(),
-                  !(source.isHostBodyUnknown && cursors[source.hash] != nil),
-                  let before = source.changeFingerprint(),
-                  !cursors[source.hash].matches(before, acceptingPartial: budget != nil) else {
+            guard let source, source.canRead() else {
+                result.checked += 1
+                report(result.checked)
+                continue
+            }
+            let cursor = cursors[source.hash]
+            let hostLookup = source.hostBodyLookup
+            let scanIncomplete = hostLookup?.isScanIncomplete == true
+            let readBody = indexBodies && hostLookup != .unknown
+                && !(scanIncomplete && cursor?.hasIndexedExcerpts == true)
+            let cardOnly = scanIncomplete && !readBody
+            // A complete host scan must revisit a card marked by an earlier
+            // incomplete scan, even when both scans found no body.
+            let acceptingPartial = budget != nil && (hostLookup == nil || scanIncomplete)
+            guard let before = source.changeFingerprint(cardOnly: cardOnly),
+                  !cursor.matches(before, acceptingPartial: acceptingPartial) else {
                 result.checked += 1
                 report(result.checked)
                 continue
@@ -839,10 +838,11 @@ public actor SessionIndexService {
             var wholeHeadBytes: Int64?
             var planBytes: Int64 = 0
             if let budget {
-                let sourceBytes = sourceSize(for: source)
+                let sourceBytes = cardOnly ? GrokHostSessionReader.sourceSize(metadata: source.url, body: nil)
+                    : sourceSize(for: source)
                 plan = sourceBytes.flatMap {
                     source.adapter.boundedIndexReadPlan(
-                        fileURL: source.url, sourceBytes: $0, indexBodies: indexBodies
+                        fileURL: source.url, sourceBytes: $0, indexBodies: readBody
                     )
                 }
                 let fallbackBytes = SessionLogByteReader.isCompressedName(source.url.lastPathComponent)
@@ -908,7 +908,7 @@ public actor SessionIndexService {
                     }
                     var transcriptTruncated = false
                     let excerpts: [SessionIndexStore.MessageExcerpt]?
-                    if indexBodies, !source.isHostBodyUnknown {
+                    if readBody {
                         guard source.canRead() else { throw SessionIndexReadDeferred() }
                         result.parsed += 1
                         do {
@@ -932,14 +932,14 @@ public actor SessionIndexService {
                     )
                     entry.requiresFullRefresh = (plan?.requiresFullRefresh == true && !readWholeHead)
                         || transcriptTruncated
-                        || source.isHostBodyScanIncomplete
-                    entry.clearsPartial = cursors[source.hash]?.requiresFullRefresh == true
+                        || scanIncomplete
+                    entry.clearsPartial = cursor?.requiresFullRefresh == true
                     return entry
                 }
                 // If it changed during the read, leave the old cursor and
                 // retry on a later refresh. A partial read never marks newer
                 // contents as indexed.
-                if !Task.isCancelled, source.canRead(), source.changeFingerprint() == before {
+                if !Task.isCancelled, source.canRead(), source.changeFingerprint(cardOnly: cardOnly) == before {
                     result.entries.append(entry)
                     excerptBytes += entry.excerpts?.reduce(0) { $0 + $1.excerpt.utf8.count } ?? 0
                 }
@@ -953,10 +953,10 @@ public actor SessionIndexService {
                 result.budgetExhausted = true
                 break
             } catch SessionParseError.invalidFormat {
-                if !Task.isCancelled, cursors[source.hash] != nil,
+                if !Task.isCancelled, cursor != nil,
                    (source.adapter.provider == .grok || source.adapter.provider == .cursor),
                    GrokHostSessionReader.hasConfirmedSessionIDMismatch(at: source.url),
-                   source.canRead(), source.changeFingerprint() == before {
+                   source.canRead(), source.changeFingerprint(cardOnly: cardOnly) == before {
                     result.invalidatedPaths.append(source.url.path)
                 }
                 KitLog.warn(

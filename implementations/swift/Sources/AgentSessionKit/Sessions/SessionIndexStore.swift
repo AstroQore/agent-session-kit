@@ -451,16 +451,21 @@ public actor SessionIndexStore {
         public let size: Int64
         public let sessionRow: Int64?
         let requiresFullRefresh: Bool
+        let hasIndexedExcerpts: Bool
 
         public init(mtimeNanos: Int64, size: Int64, sessionRow: Int64?) {
             self.init(mtimeNanos: mtimeNanos, size: size, sessionRow: sessionRow, requiresFullRefresh: false)
         }
 
-        init(mtimeNanos: Int64, size: Int64, sessionRow: Int64?, requiresFullRefresh: Bool) {
+        init(
+            mtimeNanos: Int64, size: Int64, sessionRow: Int64?, requiresFullRefresh: Bool,
+            hasIndexedExcerpts: Bool = false
+        ) {
             self.mtimeNanos = mtimeNanos
             self.size = size
             self.sessionRow = sessionRow
             self.requiresFullRefresh = requiresFullRefresh
+            self.hasIndexedExcerpts = hasIndexedExcerpts
         }
     }
 
@@ -481,7 +486,8 @@ public actor SessionIndexStore {
         let placeholders = Array(repeating: "?", count: pathHashes.count).joined(separator: ",")
         let statement = try prepare(
             """
-            SELECT f.path_hash, f.mtime_ns, f.size, f.session_row, m.key IS NOT NULL
+            SELECT f.path_hash, f.mtime_ns, f.size, f.session_row, m.key IS NOT NULL,
+                   EXISTS(SELECT 1 FROM session_messages WHERE session_row = f.session_row)
               FROM session_files f
               LEFT JOIN session_index_meta m ON m.key = '\(Self.partialPrefix)' || f.path_hash
              WHERE f.path_hash IN (\(placeholders))
@@ -498,7 +504,8 @@ public actor SessionIndexStore {
                     size: sqlite3_column_int64(statement, 2),
                     sessionRow: sqlite3_column_type(statement, 3) == SQLITE_NULL
                         ? nil : sqlite3_column_int64(statement, 3),
-                    requiresFullRefresh: sqlite3_column_int(statement, 4) != 0
+                    requiresFullRefresh: sqlite3_column_int(statement, 4) != 0,
+                    hasIndexedExcerpts: sqlite3_column_int(statement, 5) != 0
                 )
             }
             result = sqlite3_step(statement)

@@ -1389,6 +1389,133 @@ final class GrokHostSessionTests: XCTestCase {
         )
     }
 
+    func testN1PartialExportCannotReplaceIndexedExcerpts() async throws {
+        let id = "n1-preserve"
+        let meta = try card(id, store: "agent-host")
+        let root = home.appendingPathComponent(".grok/agent-host/projects")
+        for project in ["one", "two"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(project), withIntermediateDirectories: true)
+        }
+        let visible = try XCTUnwrap(GrokHostSessionReader.directories(in: root, limit: 1).names.first)
+        let hidden = visible == "one" ? "two" : "one"
+        func export(_ project: String, _ token: String) throws -> URL {
+            try write("""
+            {"role":"assistant","message":{"content":"\(token)"}}
+            """, ".grok/agent-host/projects/\(project)/agent-transcripts/\(id)/\(id).jsonl")
+        }
+        let original = try export(hidden, "originalexcerpt")
+        let store = try SessionIndexStore(url: home.appendingPathComponent("n1.sqlite"))
+        let full = SessionIndexService(homeDirectory: home.path, store: store,
+            registry: SessionProviderRegistry(adapters: [cli]), bodyIndexing: { true })
+        await full.refreshIndexFully()
+        _ = try export(visible, "replacementexcerpt")
+        let limited = limitedIndex(store)
+        let refresh = await limited.refreshIndexFully()
+        XCTAssertTrue(refresh.discoveryTruncated)
+        let oldHits = try await full.search("originalexcerpt")
+        let newHits = try await full.search("replacementexcerpt")
+        XCTAssertEqual(oldHits.count, 1)
+        XCTAssertTrue(newHits.isEmpty)
+
+        let emptyStore = try SessionIndexStore(url: home.appendingPathComponent("n1-new.sqlite"))
+        let first = limitedIndex(emptyStore)
+        await first.refreshIndexFully()
+        let freshHits = try await first.search("replacementexcerpt")
+        XCTAssertEqual(freshHits.count, 1)
+        let cursor = try await emptyStore.fileCursor(pathHash: SessionIndexService.pathHash(meta.path))
+        XCTAssertEqual(cursor?.requiresFullRefresh, true)
+
+        try FileManager.default.removeItem(at: original)
+        await full.refreshIndexFully()
+        let finalHits = try await full.search("replacementexcerpt")
+        XCTAssertEqual(finalHits.count, 1)
+        let obsolete = try await full.search("originalexcerpt")
+        XCTAssertTrue(obsolete.isEmpty)
+    }
+
+    func testN2UnknownExportStillRefreshesAndInvalidatesCard() async throws {
+        let id = "n2-card"
+        let meta = try card(id, store: "agent-host")
+        let root = home.appendingPathComponent(".grok/agent-host/projects")
+        for project in ["one", "two"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(project), withIntermediateDirectories: true)
+        }
+        let visible = try XCTUnwrap(GrokHostSessionReader.directories(in: root, limit: 1).names.first)
+        let hidden = visible == "one" ? "two" : "one"
+        _ = try write("""
+        {"role":"assistant","message":{"content":"retainedexcerpt"}}
+        """, ".grok/agent-host/projects/\(hidden)/agent-transcripts/\(id)/\(id).jsonl")
+        let store = try SessionIndexStore(url: home.appendingPathComponent("n2.sqlite"))
+        let full = SessionIndexService(homeDirectory: home.path, store: store,
+            registry: SessionProviderRegistry(adapters: [cli]), bodyIndexing: { true })
+        await full.refreshIndexFully()
+        let limited = limitedIndex(store)
+        let budget = SessionIndexRefreshBudget(maxFiles: 10, maxBytes: 1024 * 1024, maxFileBytes: 1024 * 1024)
+        let candidates = [SessionIndexCandidate(provider: .grok, url: meta)]
+        _ = try card(id, store: "agent-host", overrides: ["title": "Updated card", "isArchived": true])
+        let refresh = await limited.refreshIndexCandidates(candidates, budget: budget)
+        XCTAssertTrue(refresh.discoveryTruncated)
+        let updated = try await limited.summary(provider: .grok, sessionID: id)
+        XCTAssertEqual(updated?.title, "Updated card")
+        XCTAssertEqual(updated?.isArchived, true)
+        let retained = try await limited.search("retainedexcerpt")
+        XCTAssertEqual(retained.count, 1)
+
+        _ = try card(id, store: "agent-host", overrides: ["sessionId": "different-id"])
+        _ = await limited.refreshIndexCandidates(candidates, budget: budget)
+        let removed = try await limited.summary(provider: .grok, sessionID: id)
+        XCTAssertNil(removed)
+    }
+
+    func testN3CandidateRefreshReportsTruncatedLegacyFallbackScan() async throws {
+        let id = "n3-fallback"
+        let meta = try card(id, store: "agent-host-daemon", overrides: ["origin": "migrated-from-renderer-cas"])
+        for project in ["one", "two"] {
+            _ = try write("fixture", ".cursor/projects/\(project)/marker")
+        }
+        _ = try write("""
+        {"role":"assistant","message":{"content":[{"type":"text","text":"fallbackexcerpt"}]}}
+        """, ".cursor/projects/one/agent-transcripts/\(id)/\(id).jsonl")
+        let store = try SessionIndexStore(url: home.appendingPathComponent("n3.sqlite"))
+        let full = SessionIndexService(homeDirectory: home.path, store: store,
+            registry: SessionProviderRegistry(adapters: [desktop]), bodyIndexing: { true })
+        await full.refreshIndexFully()
+        let before = try await full.search("fallbackexcerpt")
+        XCTAssertTrue(before.contains { $0.summary.sourcePath == meta.path })
+        let limited = limitedIndex(store)
+        let result = await limited.refreshIndexCandidates(
+            [SessionIndexCandidate(provider: .cursor, url: meta)],
+            budget: SessionIndexRefreshBudget(maxFiles: 10, maxBytes: 1024 * 1024, maxFileBytes: 1024 * 1024)
+        )
+        XCTAssertTrue(result.discoveryTruncated)
+        let after = try await limited.search("fallbackexcerpt")
+        XCTAssertTrue(after.contains { $0.summary.sourcePath == meta.path })
+    }
+
+    func testN4MigrationRetainsErrorOnlyAndInjectionOnlyLegacyRows() throws {
+        let examples = [
+            ("error-only", #"{"type":"turn_ended","status":"error","error":"Synthetic failed turn"}"#),
+            ("reply-and-error", #"{"role":"assistant","message":{"content":[{"type":"text","text":"Synthetic answer"}]}}"#
+                + "\n" + #"{"type":"turn_ended","status":"error","error":"Synthetic failed turn"}"#),
+            ("injection-only", #"{"role":"user","message":{"content":"<dynamic_tools>fixture</dynamic_tools>"}}"#),
+        ]
+        for (id, line) in examples {
+            let legacy = try write(line + "\n", ".cursor/projects/example/agent-transcripts/\(id)/\(id).jsonl")
+            let meta = try card(id, store: "agent-host-daemon", overrides: ["origin": "migrated-from-renderer-cas"])
+            _ = try body(id, store: "agent-host-daemon")
+            let paths = desktop.discoverSessionFiles(homeDirectory: home.path).map(SessionPathGuard.pathComponents)
+            XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(legacy)), id)
+            XCTAssertTrue(paths.contains(SessionPathGuard.pathComponents(meta)), id)
+        }
+    }
+
+    private func limitedIndex(_ store: SessionIndexStore) -> SessionIndexService {
+        SessionIndexService(homeDirectory: home.path, store: store,
+            registry: SessionProviderRegistry(adapters: [cli, desktop]),
+            hostScanLimits: GrokHostSessionReader.ScanLimits(maxProjects: 1, maxSessions: 10),
+            bodyIndexing: { true })
+    }
+
     // MARK: - Synthetic stores
 
     private func index() throws -> SessionIndexService {
