@@ -81,10 +81,32 @@ public enum LiveSQLiteReader {
         return try? body(handle)
     }
 
+    /// A checkpointed view for migration matching. An outstanding WAL
+    /// could contain a different card, so leave that source independent.
+    /// A 0-byte `-wal` file left behind after a clean checkpoint is empty
+    /// and treated as checkpointed.
+    static func readImmutable<T>(at url: URL, _ body: (OpaquePointer) throws -> T) -> T? {
+        guard hasNoOutstandingWAL(at: url),
+              let handle = open(path: immutableURI(url.path), uri: true)
+        else { return nil }
+        defer { sqlite3_close_v2(handle) }
+        return try? body(handle)
+    }
+
+    /// True when no `-wal` sibling exists, or the `-wal` sibling is a
+    /// regular 0-byte file (already checkpointed).
+    static func hasNoOutstandingWAL(at url: URL) -> Bool {
+        var info = stat()
+        if lstat(url.path + "-wal", &info) != 0 {
+            return errno == ENOENT
+        }
+        return (info.st_mode & S_IFMT) == S_IFREG && info.st_size == 0
+    }
+
     /// The file's header says WAL (format bytes 18 and 19 are both 2) and no
-    /// `-wal` sibling exists.
+    /// non-empty `-wal` sibling exists.
     static func isCheckpointedWALDatabase(_ url: URL) -> Bool {
-        guard !FileManager.default.fileExists(atPath: url.path + "-wal"),
+        guard hasNoOutstandingWAL(at: url),
               let handle = try? FileHandle(forReadingFrom: url)
         else { return false }
         defer { try? handle.close() }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Grok sessions: a directory per conversation at
@@ -15,16 +16,48 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
 
     public func roots(homeDirectory: String) -> [URL] {
         let home = URL(fileURLWithPath: homeDirectory)
-        return [
+        return legacyRoots(home: home) + [GrokHostSessionReader.Store.cli.sessionsRoot(home: home)].compactMap { $0 }
+    }
+
+    private func legacyRoots(home: URL) -> [URL] {
+        [
             home.appendingPathComponent(".grok/sessions"),
             home.appendingPathComponent(".grok/archived_sessions")
         ]
     }
 
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
-        roots(homeDirectory: homeDirectory).flatMap { root in
+        discoverSessionFilesWithStatus(homeDirectory: homeDirectory).files
+    }
+
+    public func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
+        discoverSessionFilesWithStatus(
+            homeDirectory: homeDirectory,
+            transcriptMap: nil,
+            maxProjects: GrokHostSessionReader.maxProjects,
+            maxSessions: GrokHostSessionReader.maxSessions
+        )
+    }
+
+    func discoverSessionFilesWithStatus(
+        homeDirectory: String,
+        transcriptMap: GrokHostSessionReader.TranscriptMap? = nil,
+        maxProjects: Int,
+        maxSessions: Int
+    ) -> SessionDiscoveryResult {
+        let home = URL(fileURLWithPath: homeDirectory)
+        let legacy = legacyRoots(home: home).flatMap { root in
             SessionParsing.collectFiles(under: root) { $0.lastPathComponent == Self.summaryFileName }
         }
+        let host = GrokHostSessionReader.discover(home: home, store: .cli, maxSessions: maxSessions)
+        let transcriptsTruncated = transcriptMap?.truncated
+            ?? GrokHostSessionReader.buildTranscriptMap(
+                home: home, store: .cli, maxProjects: maxProjects, maxSessions: maxSessions
+            ).truncated
+        return SessionDiscoveryResult(
+            files: legacy + host.files,
+            truncated: host.truncated || transcriptsTruncated
+        )
     }
 
     static let summaryFileName = "summary.json"
@@ -33,6 +66,29 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     // MARK: - Metadata
 
     public func extractMetadata(fileURL: URL) throws -> SessionSummary {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            return try GrokHostSessionReader.summary(
+                at: fileURL, provider: provider, body: GrokHostSessionReader.transcriptURL(for: fileURL)
+            )
+        }
+        return try extractLegacyMetadata(fileURL: fileURL)
+    }
+
+    func extractMetadata(
+        fileURL: URL,
+        transcriptMap: GrokHostSessionReader.TranscriptMap
+    ) throws -> SessionSummary {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            return try GrokHostSessionReader.summary(
+                at: fileURL,
+                provider: provider,
+                body: transcriptMap.lookup(forMetadata: fileURL).readableURL
+            )
+        }
+        return try extractLegacyMetadata(fileURL: fileURL)
+    }
+
+    private func extractLegacyMetadata(fileURL: URL) throws -> SessionSummary {
         guard let root = SessionParsing.jsonObject(at: fileURL) else {
             throw SessionParseError.unreadable(fileURL.path)
         }
@@ -93,6 +149,46 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
     // MARK: - Transcript
 
     public func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            _ = try GrokHostSessionReader.card(at: fileURL)
+            let lookup = GrokHostSessionReader.transcriptLookup(for: fileURL)
+            guard let body = lookup.readableURL else { return .empty }
+            let doc = try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+            if lookup.isScanIncomplete, !doc.truncated {
+                return TranscriptDocument(
+                    messages: doc.messages,
+                    totalMessageCount: doc.totalMessageCount,
+                    truncated: true
+                )
+            }
+            return doc
+        }
+        return try parseLegacyTranscript(fileURL: fileURL, range: range)
+    }
+
+    func parseTranscript(
+        fileURL: URL,
+        range: Range<Int>?,
+        transcriptMap: GrokHostSessionReader.TranscriptMap
+    ) throws -> TranscriptDocument {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            _ = try GrokHostSessionReader.card(at: fileURL)
+            let lookup = transcriptMap.lookup(forMetadata: fileURL)
+            guard let body = lookup.readableURL else { return .empty }
+            let doc = try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+            if lookup.isScanIncomplete, !doc.truncated {
+                return TranscriptDocument(
+                    messages: doc.messages,
+                    totalMessageCount: doc.totalMessageCount,
+                    truncated: true
+                )
+            }
+            return doc
+        }
+        return try parseLegacyTranscript(fileURL: fileURL, range: range)
+    }
+
+    private func parseLegacyTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
         let history = fileURL.deletingLastPathComponent()
             .appendingPathComponent(Self.chatHistoryFileName)
         guard FileManager.default.fileExists(atPath: history.path) else {
@@ -135,10 +231,53 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
         }
     }
 
+    public func changeFingerprint(fileURL: URL) -> SessionChangeFingerprint? {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            return GrokHostSessionReader.fingerprint(
+                metadata: fileURL, body: GrokHostSessionReader.transcriptURL(for: fileURL)
+            )
+        }
+        return SessionChangeFingerprint.file(at: fileURL)
+    }
+
+    func changeFingerprint(
+        fileURL: URL,
+        transcriptMap: GrokHostSessionReader.TranscriptMap
+    ) -> SessionChangeFingerprint? {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            return GrokHostSessionReader.fingerprint(
+                metadata: fileURL,
+                body: transcriptMap.lookup(forMetadata: fileURL).readableURL
+            )
+        }
+        return SessionChangeFingerprint.file(at: fileURL)
+    }
+
+    public func transcriptFileURL(for fileURL: URL) -> URL? {
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            return GrokHostSessionReader.transcriptURL(for: fileURL)
+        }
+        let history = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(Self.chatHistoryFileName)
+        var info = stat()
+        guard lstat(history.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        return history
+    }
+
+    public func supportsDeletion(for summary: SessionSummary) -> Bool {
+        summary.provider == .grok
+            && GrokHostSessionReader.store(of: URL(fileURLWithPath: summary.sourcePath)) == nil
+    }
+
     // MARK: - Deletion
 
     public func deletionPlan(for summary: SessionSummary, homeDirectory: String) throws -> SessionDeletionPlan {
         let fileURL = URL(fileURLWithPath: summary.sourcePath)
+        if GrokHostSessionReader.store(of: fileURL) == .cli {
+            throw SessionDeleteError.providerIsReadOnly(.grok)
+        }
         guard fileURL.lastPathComponent == Self.summaryFileName else {
             throw SessionParseError.invalidFormat("\(summary.sourcePath): not a Grok session summary")
         }
@@ -148,6 +287,12 @@ public struct GrokSessionAdapter: SessionProviderAdapter {
                 "\(summary.sourcePath): parent directory is not named after the session id"
             )
         }
+        let home = URL(fileURLWithPath: homeDirectory)
+        let legacy = legacyRoots(home: home).map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+        let host = home.appendingPathComponent(".grok/agent-host").resolvingSymlinksInPath().standardizedFileURL.path
+        guard SessionDeleter.isContained(sessionDir.path, in: legacy),
+              !SessionDeleter.isContained(sessionDir.path, in: [host])
+        else { throw SessionDeleteError.pathEscapesProviderRoot }
         return SessionDeletionPlan(
             provider: .grok,
             pathsToRemove: [sessionDir.path],

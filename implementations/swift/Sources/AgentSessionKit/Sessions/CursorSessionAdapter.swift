@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-/// Cursor agent sessions, in two stores that one `SessionProvider.cursor`
+/// Cursor agent sessions and Grok Build desktop sessions that `SessionProvider.cursor`
 /// lists together:
 ///
 /// - `~/.cursor/chats/<workspace-hash>/<agent-id>/store.db` — one SQLite
@@ -10,6 +10,8 @@ import SQLite3
 /// - `~/.cursor/projects/<cwd slug>/agent-transcripts/<agent-id>/<agent-id>.jsonl`
 ///   — the agent transcript, where every conversation since lands. See
 ///   `CursorAgentTranscript` for the format.
+/// - `~/.grok/agent-host-daemon/sessions/<id>/meta.json` — Grok Build desktop
+///   cards with a separate main JSONL export under the same host root.
 ///
 /// **One id, one row.** A conversation from before the move has both files
 /// under the same agent id; the store is the richer of the two (workspace,
@@ -52,25 +54,441 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
         return [
             home.appendingPathComponent(Self.chatsDirectory, isDirectory: true),
             home.appendingPathComponent(CursorAgentTranscript.projectsDirectory, isDirectory: true)
-        ]
+        ] + [GrokHostSessionReader.Store.desktop.sessionsRoot(home: home)].compactMap { $0 }
     }
 
     static let chatsDirectory = ".cursor/chats"
 
     public func discoverSessionFiles(homeDirectory: String) -> [URL] {
+        discoverSessionFilesWithStatus(homeDirectory: homeDirectory).files
+    }
+
+    public func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
+        let home = URL(fileURLWithPath: homeDirectory)
+        let transcripts = GrokHostSessionReader.buildTranscriptMap(home: home, store: .desktop)
+        let discovered = discoverSessionFiles(homeDirectory: homeDirectory, transcriptMap: transcripts)
+        return SessionDiscoveryResult(files: discovered.files, truncated: discovered.truncated)
+    }
+
+    /// Single-pass discovery that builds the legacy candidate map once and
+    /// reuses `transcriptMap` so neither `.cursor/` nor `.grok/` is
+    /// re-enumerated per session.
+    func discoverSessionFiles(
+        homeDirectory: String,
+        transcriptMap: GrokHostSessionReader.TranscriptMap,
+        maxProjects: Int = CursorAgentTranscript.maxProjects,
+        maxSessions: Int = GrokHostSessionReader.maxSessions,
+        maxTranscriptBytes: Int64 = CursorAgentTranscript.maxHostTranscriptBytes,
+        maxTranscriptLines: Int = CursorAgentTranscript.maxHostTranscriptLines,
+        maxTranscriptLineBytes: Int = CursorAgentTranscript.maxHostTranscriptLineBytes
+    ) -> (
+        files: [URL],
+        fallbackLegacy: [String: URL],
+        migrationReplacements: [[String]: URL],
+        truncated: Bool
+    ) {
         let home = URL(fileURLWithPath: homeDirectory)
         let stores = SessionParsing.collectFiles(
             under: home.appendingPathComponent(Self.chatsDirectory, isDirectory: true)
         ) { $0.lastPathComponent == Self.storeFileName }
+        let allTranscripts = CursorAgentTranscript.discoverWithStatus(
+            projectsRoot: home.appendingPathComponent(CursorAgentTranscript.projectsDirectory, isDirectory: true),
+            maxProjects: maxProjects,
+            maxTranscripts: maxSessions
+        )
+
+        var legacyByID: [String: [URL]] = [:]
+        for store in stores {
+            let id = store.deletingLastPathComponent().lastPathComponent
+            legacyByID[id, default: []].append(store)
+        }
+        for transcript in allTranscripts.files {
+            let id = CursorAgentTranscript.agentID(of: transcript)
+            legacyByID[id, default: []].append(transcript)
+        }
+
+        let host = GrokHostSessionReader.discover(home: home, store: .desktop, maxSessions: maxSessions)
+        let truncated = allTranscripts.truncated || host.truncated || transcriptMap.truncated
+        var fallbackLegacy: [String: URL] = [:]
+        var migrationReplacements: [[String]: URL] = [:]
+        var superseded: Set<[String]> = []
+        if !truncated {
+            for meta in host.files {
+                let id = meta.deletingLastPathComponent().lastPathComponent
+                guard let candidates = legacyByID[id], candidates.count == 1, let candidate = candidates.first else {
+                    continue
+                }
+                if let hostBody = transcriptMap.url(forSessionID: id) {
+                    if Self.verifyMigratedReplacement(
+                        metadata: meta,
+                        candidate: candidate,
+                        hostBody: hostBody,
+                        maxTranscriptBytes: maxTranscriptBytes,
+                        maxTranscriptLines: maxTranscriptLines,
+                        maxTranscriptLineBytes: maxTranscriptLineBytes
+                    ) {
+                        let key = SessionPathGuard.pathComponents(candidate)
+                        migrationReplacements[key] = meta
+                        superseded.insert(key)
+                    }
+                } else if transcriptMap.lookup(forSessionID: id) == .missing,
+                          Self.verifyFallbackLegacy(metadata: meta, candidate: candidate) {
+                    fallbackLegacy[meta.path] = candidate
+                }
+            }
+        }
+
         // `chats/<hash>/<agent id>/store.db`: the directory is the agent id.
+        // Keep Cursor's legacy store-over-JSONL rule when no valid host card
+        // exists for that id, but never hide a legacy JSONL alongside an
+        // unverified valid host card when both legacy formats coexist.
         let storeIDs = Set(stores.map { $0.deletingLastPathComponent().lastPathComponent.lowercased() })
-        let transcripts = CursorAgentTranscript.discover(
-            projectsRoot: home.appendingPathComponent(CursorAgentTranscript.projectsDirectory, isDirectory: true)
-        ).filter { !storeIDs.contains(CursorAgentTranscript.agentID(of: $0).lowercased()) }
-        return stores + transcripts
+        var validHostIDs: Set<String> = []
+        for meta in host.files {
+            let lowerID = meta.deletingLastPathComponent().lastPathComponent.lowercased()
+            guard storeIDs.contains(lowerID) else { continue }
+            if (try? GrokHostSessionReader.card(at: meta)) != nil {
+                validHostIDs.insert(lowerID)
+            }
+        }
+        let transcripts = allTranscripts.files.filter { transcript in
+            let id = CursorAgentTranscript.agentID(of: transcript).lowercased()
+            if validHostIDs.contains(id) { return true }
+            return !storeIDs.contains(id)
+        }
+        let files = (stores + transcripts).filter { !superseded.contains(SessionPathGuard.pathComponents($0)) } + host.files
+        return (files, fallbackLegacy, migrationReplacements, truncated)
+    }
+
+    /// Resolves fallback legacy bodies for a batch of desktop host card
+    /// candidates in one pass (used by `refreshIndexCandidates`).
+    static func buildDesktopFallbackMap(
+        for metadataURLs: [URL],
+        home: URL,
+        transcriptMap: GrokHostSessionReader.TranscriptMap,
+        maxProjects: Int = GrokHostSessionReader.maxProjects
+    ) -> (files: [String: URL], truncated: Bool) {
+        guard !transcriptMap.truncated else { return ([:], false) }
+        let needsFallback = metadataURLs.filter {
+            GrokHostSessionReader.store(of: $0) == .desktop
+                && transcriptMap.lookup(forMetadata: $0) == .missing
+        }
+        guard !needsFallback.isEmpty else { return ([:], false) }
+        let wantedIDs = Set(needsFallback.map { $0.deletingLastPathComponent().lastPathComponent })
+        var legacyByID: [String: [URL]] = [:]
+        if let chats = SessionPathGuard.resolve(home, [".cursor", "chats"], leaf: .directory) {
+            for hash in GrokHostSessionReader.directories(in: chats).names {
+                for id in wantedIDs {
+                    if let store = SessionPathGuard.resolve(chats, [hash, id, storeFileName]) {
+                        legacyByID[id, default: []].append(store)
+                    }
+                }
+            }
+        }
+        if let projects = SessionPathGuard.resolve(home, [".cursor", "projects"], leaf: .directory) {
+            let projectList = GrokHostSessionReader.directories(in: projects, limit: maxProjects)
+            if projectList.truncated { return ([:], true) }
+            for project in projectList.names {
+                for id in wantedIDs {
+                    if let transcript = SessionPathGuard.resolve(projects, [project, "agent-transcripts", id, id + ".jsonl"]) {
+                        legacyByID[id, default: []].append(transcript)
+                    }
+                }
+            }
+        }
+        var out: [String: URL] = [:]
+        for meta in needsFallback {
+            let id = meta.deletingLastPathComponent().lastPathComponent
+            guard let candidates = legacyByID[id], candidates.count == 1, let candidate = candidates.first else {
+                continue
+            }
+            if verifyFallbackLegacy(metadata: meta, candidate: candidate) {
+                out[meta.path] = candidate
+            }
+        }
+        return (out, false)
     }
 
     static let storeFileName = "store.db"
+
+    private struct MigrationCacheKey: Equatable {
+        let metaMtime: Int64
+        let metaSize: Int64
+        let legacyPath: String
+        let legacyMtime: Int64
+        let legacySize: Int64
+        let walPresent: Bool
+        let walMtime: Int64
+        let walSize: Int64
+        let hostBodyPath: String
+        let hostBodyMtime: Int64
+        let hostBodySize: Int64
+        let maxTranscriptBytes: Int64
+        let maxTranscriptLines: Int
+        let maxTranscriptLineBytes: Int
+    }
+
+    private final class MigrationVerificationCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (key: MigrationCacheKey, verified: Bool)] = [:]
+        private let maxEntries = 16_384
+
+        func lookup(_ path: String, key: MigrationCacheKey) -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[path], entry.key == key else { return nil }
+            return entry.verified
+        }
+
+        func store(_ path: String, key: MigrationCacheKey, verified: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count >= maxEntries, entries[path] == nil {
+                entries.removeAll(keepingCapacity: true)
+            }
+            entries[path] = (key, verified)
+        }
+    }
+
+    private static let migrationCache = MigrationVerificationCache()
+
+    /// Verifies that a migrated host card's transcript export covers the single
+    /// legacy source by content, caching the result by the stat fingerprints
+    /// of `metadata`, `candidate` (plus any `-wal`), and `hostBody` so
+    /// unchanged sessions do not re-read SQLite or JSONL on later refreshes.
+    private static func verifyMigratedReplacement(
+        metadata: URL,
+        candidate: URL,
+        hostBody: URL,
+        maxTranscriptBytes: Int64 = CursorAgentTranscript.maxHostTranscriptBytes,
+        maxTranscriptLines: Int = CursorAgentTranscript.maxHostTranscriptLines,
+        maxTranscriptLineBytes: Int = CursorAgentTranscript.maxHostTranscriptLineBytes
+    ) -> Bool {
+        guard GrokHostSessionReader.isMetadataFile(metadata),
+              let metaStat = try? SessionChangeFingerprint.statFingerprint(metadata.path).get(),
+              let legacyStat = try? SessionChangeFingerprint.statFingerprint(candidate.path).get(),
+              let hostBodyStat = try? SessionChangeFingerprint.statFingerprint(hostBody.path).get()
+        else { return false }
+
+        var walPresent = false
+        var walMtime: Int64 = 0
+        var walSize: Int64 = 0
+        if candidate.lastPathComponent == storeFileName {
+            var info = stat()
+            if lstat(candidate.path + "-wal", &info) == 0 {
+                walPresent = true
+                walMtime = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+                walSize = Int64(info.st_size)
+            }
+        }
+
+        let cacheKey = MigrationCacheKey(
+            metaMtime: metaStat.mtimeNanos,
+            metaSize: metaStat.size,
+            legacyPath: candidate.path,
+            legacyMtime: legacyStat.mtimeNanos,
+            legacySize: legacyStat.size,
+            walPresent: walPresent,
+            walMtime: walMtime,
+            walSize: walSize,
+            hostBodyPath: hostBody.path,
+            hostBodyMtime: hostBodyStat.mtimeNanos,
+            hostBodySize: hostBodyStat.size,
+            maxTranscriptBytes: maxTranscriptBytes,
+            maxTranscriptLines: maxTranscriptLines,
+            maxTranscriptLineBytes: maxTranscriptLineBytes
+        )
+        if let cached = migrationCache.lookup(metadata.path, key: cacheKey) {
+            return cached
+        }
+
+        let verified = verifyMigratedReplacementUncached(
+            metadata: metadata,
+            candidate: candidate,
+            hostBody: hostBody,
+            maxTranscriptBytes: maxTranscriptBytes,
+            maxTranscriptLines: maxTranscriptLines,
+            maxTranscriptLineBytes: maxTranscriptLineBytes
+        )
+        migrationCache.store(metadata.path, key: cacheKey, verified: verified)
+        return verified
+    }
+
+    /// Content-based migration verification:
+    /// - migration marker present (`card.migrated`)
+    /// - exact session ID match
+    /// - host body readable in full within bounded limits (`!hostDoc.truncated`)
+    /// - legacy body readable in full within bounded limits (non-empty `-wal`
+    ///   prevents reading SQLite safely and yields unverified)
+    /// - every legacy message except known injected context appears in order
+    ///   in the readable host transcript. At least one message must match.
+    private static func verifyMigratedReplacementUncached(
+        metadata: URL,
+        candidate: URL,
+        hostBody: URL,
+        maxTranscriptBytes: Int64 = CursorAgentTranscript.maxHostTranscriptBytes,
+        maxTranscriptLines: Int = CursorAgentTranscript.maxHostTranscriptLines,
+        maxTranscriptLineBytes: Int = CursorAgentTranscript.maxHostTranscriptLineBytes
+    ) -> Bool {
+        guard let card = try? GrokHostSessionReader.card(at: metadata), card.migrated else { return false }
+        guard let hostDoc = try? CursorAgentTranscript.hostTranscript(
+            fileURL: hostBody,
+            range: nil,
+            maxBytes: maxTranscriptBytes,
+            maxLines: maxTranscriptLines,
+            maxLineBytes: maxTranscriptLineBytes
+        ), !hostDoc.truncated
+        else { return false }
+
+        let legacyMessages: [(role: SessionRole, text: String)]
+        if candidate.lastPathComponent == storeFileName {
+            guard let read = LiveSQLiteReader.readImmutable(at: candidate, { database -> [(role: SessionRole, text: String)]? in
+                guard let legacyCard = try Self.card(database), legacyCard.agentID == card.sessionId else {
+                    return nil
+                }
+                guard let rootBlobID = legacyCard.rootBlobID, !rootBlobID.isEmpty else {
+                    return []
+                }
+                guard let walk = try Self.walk(database, from: rootBlobID, collectingTranscript: true),
+                      !walk.truncated
+                else { return nil }
+                return walk.messages.map { ($0.role, $0.text) }
+            }), let messages = read else {
+                return false
+            }
+            legacyMessages = messages
+        } else {
+            guard CursorAgentTranscript.isValidLegacyTranscript(fileURL: candidate),
+                  let legacyDoc = try? CursorAgentTranscript.boundedLegacyTranscript(
+                      fileURL: candidate,
+                      range: nil,
+                      maxBytes: maxTranscriptBytes,
+                      maxLines: maxTranscriptLines,
+                      maxLineBytes: maxTranscriptLineBytes
+                  ),
+                  !legacyDoc.truncated
+            else { return false }
+            legacyMessages = legacyDoc.messages.map { ($0.role, $0.text) }
+        }
+
+        return hostMessages(hostDoc.messages, coverLegacy: legacyMessages)
+    }
+
+    private static func hostMessages(
+        _ host: [SessionMessage],
+        coverLegacy legacy: [(role: SessionRole, text: String)]
+    ) -> Bool {
+        let required = legacy.filter {
+            $0.role != .system || !CursorAgentTranscript.isPureInjectedContext($0.text)
+        }
+        guard !required.isEmpty, host.count >= required.count else { return false }
+
+        var searchFrom = 0
+        for item in required {
+            guard let found = host[searchFrom...].firstIndex(where: {
+                $0.role == item.role && $0.text == item.text
+            }) else {
+                return false
+            }
+            searchFrom = found + 1
+        }
+        return true
+    }
+
+    /// Fallback body check when a migrated desktop host card has no host
+    /// transcript export yet. This only supplies a read fallback for the card;
+    /// it does NOT suppress or prune the legacy row.
+    private static func verifyFallbackLegacy(metadata: URL, candidate: URL) -> Bool {
+        guard let card = try? GrokHostSessionReader.card(at: metadata), card.migrated else { return false }
+        if candidate.lastPathComponent == storeFileName {
+            guard let legacyID = LiveSQLiteReader.readImmutable(at: candidate, { try Self.card($0)?.agentID }),
+                  legacyID == card.sessionId
+            else { return false }
+            return true
+        }
+        return CursorAgentTranscript.isValidLegacyTranscript(fileURL: candidate)
+    }
+
+    private static func uniqueLegacyCandidate(
+        for metadata: URL,
+        maxProjects: Int = GrokHostSessionReader.maxProjects
+    ) -> URL? {
+        guard GrokHostSessionReader.isMetadataFile(metadata) else { return nil }
+        let id = metadata.deletingLastPathComponent().lastPathComponent
+        let home = SessionPathGuard.ancestor(of: metadata, levels: 5)
+        var stores: [URL] = []
+        if let chats = SessionPathGuard.resolve(home, [".cursor", "chats"], leaf: .directory) {
+            stores = GrokHostSessionReader.directories(in: chats).names.compactMap {
+                SessionPathGuard.resolve(chats, [$0, id, storeFileName])
+            }
+        }
+        var transcripts: [URL] = []
+        if let projects = SessionPathGuard.resolve(home, [".cursor", "projects"], leaf: .directory) {
+            let projectList = GrokHostSessionReader.directories(in: projects, limit: maxProjects)
+            if projectList.truncated { return nil }
+            transcripts = projectList.names.compactMap {
+                SessionPathGuard.resolve(projects, [$0, "agent-transcripts", id, id + ".jsonl"])
+            }
+        }
+        guard stores.count + transcripts.count == 1 else { return nil }
+        return stores.first ?? transcripts.first
+    }
+
+    private static func fallbackLegacySource(for metadata: URL) -> URL? {
+        guard let candidate = uniqueLegacyCandidate(for: metadata) else { return nil }
+        return verifyFallbackLegacy(metadata: metadata, candidate: candidate) ? candidate : nil
+    }
+
+    /// Standalone migration replacement check (used only when no per-round
+    /// scan map is provided).
+    static func migrationReplacement(
+        for legacy: URL,
+        home: URL,
+        maxProjects: Int = GrokHostSessionReader.maxProjects
+    ) -> URL? {
+        guard legacy.lastPathComponent == storeFileName || CursorAgentTranscript.isTranscript(legacy) else {
+            return nil
+        }
+        let id = legacy.deletingLastPathComponent().lastPathComponent
+        guard let sessions = GrokHostSessionReader.Store.desktop.sessionsRoot(home: home),
+              let host = SessionPathGuard.resolve(sessions, [id, GrokHostSessionReader.metadataName]),
+              let candidate = uniqueLegacyCandidate(for: host, maxProjects: maxProjects),
+              SessionPathGuard.pathComponents(candidate) == SessionPathGuard.pathComponents(legacy),
+              case let .unique(hostBody) = GrokHostSessionReader.transcriptLookup(for: host, maxProjects: maxProjects),
+              verifyMigratedReplacement(metadata: host, candidate: candidate, hostBody: hostBody)
+        else { return nil }
+        return host
+    }
+
+    public func changeFingerprint(fileURL: URL) -> SessionChangeFingerprint? {
+        guard GrokHostSessionReader.store(of: fileURL) == .desktop else {
+            return SessionChangeFingerprint.file(at: fileURL)
+        }
+        let lookup = GrokHostSessionReader.transcriptLookup(for: fileURL)
+        let body = lookup.readableURL ?? (lookup == .missing ? Self.fallbackLegacySource(for: fileURL) : nil)
+        return GrokHostSessionReader.fingerprint(metadata: fileURL, body: body)
+    }
+
+    func changeFingerprint(
+        fileURL: URL,
+        transcriptMap: GrokHostSessionReader.TranscriptMap,
+        fallbackLegacy: [String: URL]
+    ) -> SessionChangeFingerprint? {
+        guard GrokHostSessionReader.store(of: fileURL) == .desktop else {
+            return SessionChangeFingerprint.file(at: fileURL)
+        }
+        let lookup = transcriptMap.lookup(forMetadata: fileURL)
+        let body = lookup.readableURL ?? fallbackLegacy[fileURL.path]
+        return GrokHostSessionReader.fingerprint(metadata: fileURL, body: body)
+    }
+
+    public func transcriptFileURL(for fileURL: URL) -> URL? {
+        guard GrokHostSessionReader.store(of: fileURL) == .desktop else {
+            return fileURL
+        }
+        let lookup = GrokHostSessionReader.transcriptLookup(for: fileURL)
+        return lookup.readableURL ?? (lookup == .missing ? Self.fallbackLegacySource(for: fileURL) : nil)
+    }
 
     // MARK: - Limits
 
@@ -86,6 +504,29 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     // MARK: - Metadata
 
     public func extractMetadata(fileURL: URL) throws -> SessionSummary {
+        if GrokHostSessionReader.store(of: fileURL) == .desktop {
+            return try GrokHostSessionReader.summary(
+                at: fileURL, provider: provider, body: GrokHostSessionReader.transcriptURL(for: fileURL)
+            )
+        }
+        return try extractCursorMetadata(fileURL: fileURL)
+    }
+
+    func extractMetadata(
+        fileURL: URL,
+        transcriptMap: GrokHostSessionReader.TranscriptMap
+    ) throws -> SessionSummary {
+        if GrokHostSessionReader.store(of: fileURL) == .desktop {
+            return try GrokHostSessionReader.summary(
+                at: fileURL,
+                provider: provider,
+                body: transcriptMap.lookup(forMetadata: fileURL).readableURL
+            )
+        }
+        return try extractCursorMetadata(fileURL: fileURL)
+    }
+
+    private func extractCursorMetadata(fileURL: URL) throws -> SessionSummary {
         if CursorAgentTranscript.isTranscript(fileURL) {
             return try CursorAgentTranscript.summary(fileURL: fileURL)
         }
@@ -130,10 +571,77 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
     // MARK: - Transcript
 
     public func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
-        if CursorAgentTranscript.isTranscript(fileURL) {
-            return try CursorAgentTranscript.transcript(fileURL: fileURL, range: range)
+        try parseTranscript(fileURL: fileURL, range: range, hostLookup: nil, fallbackLegacy: nil, usePrecomputed: false)
+    }
+
+    func parseTranscript(
+        fileURL: URL,
+        range: Range<Int>?,
+        transcriptMap: GrokHostSessionReader.TranscriptMap,
+        fallbackLegacy: [String: URL]
+    ) throws -> TranscriptDocument {
+        try parseTranscript(
+            fileURL: fileURL,
+            range: range,
+            hostLookup: transcriptMap.lookup(forMetadata: fileURL),
+            fallbackLegacy: fallbackLegacy[fileURL.path],
+            usePrecomputed: true
+        )
+    }
+
+    private func parseTranscript(
+        fileURL: URL,
+        range: Range<Int>?,
+        hostLookup: GrokHostSessionReader.TranscriptMap.LookupResult?,
+        fallbackLegacy: URL?,
+        usePrecomputed: Bool
+    ) throws -> TranscriptDocument {
+        var source = fileURL
+        var migratedID: String?
+        if GrokHostSessionReader.store(of: fileURL) == .desktop {
+            let card = try GrokHostSessionReader.card(at: fileURL)
+            let lookup = usePrecomputed
+                ? (hostLookup ?? .missing)
+                : GrokHostSessionReader.transcriptLookup(for: fileURL)
+            if let body = lookup.readableURL {
+                let doc = try CursorAgentTranscript.hostTranscript(fileURL: body, range: range)
+                if lookup.isScanIncomplete, !doc.truncated {
+                    return TranscriptDocument(
+                        messages: doc.messages,
+                        totalMessageCount: doc.totalMessageCount,
+                        truncated: true
+                    )
+                }
+                return doc
+            }
+            let resolvedLegacy: URL?
+            if usePrecomputed {
+                resolvedLegacy = fallbackLegacy
+            } else {
+                resolvedLegacy = lookup == .missing ? Self.fallbackLegacySource(for: fileURL) : nil
+            }
+            guard let legacy = resolvedLegacy else { return .empty }
+            source = legacy
+            migratedID = card.sessionId
         }
-        guard let (_, walk) = Self.inspect(at: fileURL, collectingTranscript: true), let walk else {
+        if CursorAgentTranscript.isTranscript(source) {
+            if migratedID != nil {
+                return try CursorAgentTranscript.boundedLegacyTranscript(fileURL: source, range: range)
+            }
+            return try CursorAgentTranscript.transcript(fileURL: source, range: range)
+        }
+        let inspected: (card: Card, walk: Walk?)?
+        if let migratedID {
+            inspected = LiveSQLiteReader.readImmutable(at: source) { database in
+                guard let card = try Self.card(database), card.agentID == migratedID else { return nil }
+                let walk = try Self.walk(database, from: card.rootBlobID, collectingTranscript: true)
+                return (card, walk)
+            } ?? nil
+            if inspected?.walk == nil { return .empty }
+        } else {
+            inspected = Self.inspect(at: source, collectingTranscript: true)
+        }
+        guard let walk = inspected?.walk else {
             throw SessionParseError.unreadable(fileURL.lastPathComponent)
         }
         let messages = walk.messages.enumerated().map { index, message in
@@ -243,6 +751,7 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
         let lastStamp: Date?
         let messageCount: Int
         let messages: [Message]
+        let truncated: Bool
     }
 
     /// Breadth-first from `root` over every length-32 reference, resolving
@@ -326,7 +835,8 @@ public struct CursorSessionAdapter: SessionProviderAdapter {
             model: model,
             lastStamp: lastStamp > 0 ? SessionParsing.date(NSNumber(value: lastStamp)) : nil,
             messageCount: messageCount,
-            messages: messages
+            messages: messages,
+            truncated: cursor < queue.count
         )
     }
 

@@ -451,16 +451,21 @@ public actor SessionIndexStore {
         public let size: Int64
         public let sessionRow: Int64?
         let requiresFullRefresh: Bool
+        let hasIndexedExcerpts: Bool
 
         public init(mtimeNanos: Int64, size: Int64, sessionRow: Int64?) {
             self.init(mtimeNanos: mtimeNanos, size: size, sessionRow: sessionRow, requiresFullRefresh: false)
         }
 
-        init(mtimeNanos: Int64, size: Int64, sessionRow: Int64?, requiresFullRefresh: Bool) {
+        init(
+            mtimeNanos: Int64, size: Int64, sessionRow: Int64?, requiresFullRefresh: Bool,
+            hasIndexedExcerpts: Bool = false
+        ) {
             self.mtimeNanos = mtimeNanos
             self.size = size
             self.sessionRow = sessionRow
             self.requiresFullRefresh = requiresFullRefresh
+            self.hasIndexedExcerpts = hasIndexedExcerpts
         }
     }
 
@@ -481,7 +486,8 @@ public actor SessionIndexStore {
         let placeholders = Array(repeating: "?", count: pathHashes.count).joined(separator: ",")
         let statement = try prepare(
             """
-            SELECT f.path_hash, f.mtime_ns, f.size, f.session_row, m.key IS NOT NULL
+            SELECT f.path_hash, f.mtime_ns, f.size, f.session_row, m.key IS NOT NULL,
+                   EXISTS(SELECT 1 FROM session_messages WHERE session_row = f.session_row)
               FROM session_files f
               LEFT JOIN session_index_meta m ON m.key = '\(Self.partialPrefix)' || f.path_hash
              WHERE f.path_hash IN (\(placeholders))
@@ -498,7 +504,8 @@ public actor SessionIndexStore {
                     size: sqlite3_column_int64(statement, 2),
                     sessionRow: sqlite3_column_type(statement, 3) == SQLITE_NULL
                         ? nil : sqlite3_column_int64(statement, 3),
-                    requiresFullRefresh: sqlite3_column_int(statement, 4) != 0
+                    requiresFullRefresh: sqlite3_column_int(statement, 4) != 0,
+                    hasIndexedExcerpts: sqlite3_column_int(statement, 5) != 0
                 )
             }
             result = sqlite3_step(statement)
@@ -570,14 +577,20 @@ public actor SessionIndexStore {
     /// Independently confirm absence before deleting any undiscovered row.
     func pruneConfirmedMissing(
         existingPathHashes: Set<String>,
-        providers: Set<SessionProvider>
+        providers: Set<SessionProvider>,
+        homeDirectory: String,
+        cursorMigrationReplacements: [[String]: URL]? = nil
     ) async throws -> Int {
         let candidates = try staleFiles(excluding: existingPathHashes).filter {
             $0.provider.map(providers.contains) == true
         }
         guard !candidates.isEmpty else { return 0 }
         let verification = Task.detached(priority: Task.currentPriority) {
-            Self.confirmMissing(candidates)
+            Self.confirmMissing(
+                candidates,
+                home: URL(fileURLWithPath: homeDirectory),
+                cursorMigrationReplacements: cursorMigrationReplacements
+            )
         }
         let confirmed = await withTaskCancellationHandler {
             await verification.value
@@ -585,7 +598,7 @@ public actor SessionIndexStore {
             verification.cancel()
         }
         try Task.checkCancellation()
-        let deletable = try confirmed.filter { file in
+        var deletable = try confirmed.missing.filter { file in
             guard file.provider == .codex, file.path.hasSuffix(".jsonl") else { return true }
             let alternate = file.path + ".zst"
             let hash = SessionIndexService.pathHash(alternate)
@@ -593,6 +606,12 @@ public actor SessionIndexStore {
             // The original disappeared as Codex archived it. Keep the
             // existing index until the replacement has a usable row.
             return try fileCursor(pathHash: hash)?.sessionRow != nil
+        }
+        for (file, replacement) in confirmed.migrations {
+            let hash = SessionIndexService.pathHash(replacement.path)
+            if existingPathHashes.contains(hash), try fileCursor(pathHash: hash)?.sessionRow != nil {
+                deletable.append(file)
+            }
         }
         return try prune(deletable, checkingCursors: true)
     }
@@ -625,11 +644,16 @@ public actor SessionIndexStore {
         return stale
     }
 
-    private static func confirmMissing(_ candidates: [StaleFile]) -> [StaleFile] {
+    private static func confirmMissing(
+        _ candidates: [StaleFile],
+        home: URL,
+        cursorMigrationReplacements: [[String]: URL]?
+    ) -> (missing: [StaleFile], migrations: [(StaleFile, URL)]) {
         var confirmed: [StaleFile] = []
+        var migrations: [(StaleFile, URL)] = []
         var databaseRows: [DatabaseKey: [(file: StaleFile, id: String)]] = [:]
         for file in candidates {
-            guard !Task.isCancelled else { return [] }
+            guard !Task.isCancelled else { return ([], []) }
             if let provider = file.provider,
                SessionStoreLocator.isDatabaseBacked(provider)
                 || SessionStoreLocator.isRowLocator(provider: provider, url: URL(fileURLWithPath: file.path)) {
@@ -645,11 +669,22 @@ public actor SessionIndexStore {
                 // store, a Claude sidecar file was mistaken for a session.
                 // Either way discovery will not hand it out again.
                 confirmed.append(file)
+            } else if file.provider == .cursor {
+                let fileURL = URL(fileURLWithPath: file.path)
+                let replacement: URL?
+                if let cursorMigrationReplacements {
+                    replacement = cursorMigrationReplacements[SessionPathGuard.pathComponents(fileURL)]
+                } else {
+                    replacement = CursorSessionAdapter.migrationReplacement(for: fileURL, home: home)
+                }
+                if let replacement {
+                    migrations.append((file, replacement))
+                }
             }
         }
         for (key, allRows) in databaseRows {
             let database = key.database
-            guard !Task.isCancelled else { return [] }
+            guard !Task.isCancelled else { return ([], []) }
             // A row another source now stands for (a WorkBuddy log with the
             // same id) is pruned like a deleted one, as `isSuperseded` does
             // for files, so the session keeps one row in the index.
@@ -672,7 +707,7 @@ public actor SessionIndexStore {
                 confirmed.append(contentsOf: missing)
             }
         }
-        return confirmed
+        return (confirmed, migrations)
     }
 
     private struct DatabaseKey: Hashable {

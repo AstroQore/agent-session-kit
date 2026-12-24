@@ -6,6 +6,55 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
+The Swift reader now finds the two stores Grok Build writes today: the
+unified CLI's `~/.grok/agent-host` and the desktop app's
+`~/.grok/agent-host-daemon`. Their sessions are listed, indexed and read from
+the host metadata and the main JSONL export; the older Grok and Cursor stores
+read as before. A host that pins this version should read "What a host has to
+change" below before it bumps.
+
+### Added
+
+- Unified Grok Build CLI sessions stay `grok` / `grokBuild`; desktop sessions
+  stay `cursor` / `cursor` and offer no CLI resume command. A session whose
+  metadata id differs from its directory name is refused, and one with no
+  export is listed with its summary alone.
+- `SessionProviderAdapter.transcriptFileURL(for:)`: the file a session's
+  transcript is read from, which for these stores is not `sourcePath`. For a
+  database-row locator a non-nil answer does not mean a file exists.
+- `SessionProviderAdapter.supportsDeletion(for:)`: whether one session can be
+  deleted. Unified CLI and desktop sessions cannot.
+- `SessionSummary.isArchived`, set from the host metadata.
+- A discovery result says when it stopped at the session or project limit, so
+  a host can tell "no transcript" from "not scanned".
+
+### Changed
+
+- A desktop session that the app migrated from an older Cursor store replaces
+  its old index row only when the lineage is certain: the migration mark, the
+  exact id, exactly one old source across both old formats, and an export
+  shown to contain the old transcript. Anything less keeps both rows.
+- Host transcripts are read within a byte, line and line-length budget. A page
+  stops early, a truncated transcript says so, and a total that was not
+  counted is reported as unknown.
+- A line with the user role that holds only injected context blocks
+  (`<dynamic_tools>` and the like) is a system line and stays out of
+  user-scoped search.
+- The fingerprint of a host session covers which file its transcript came
+  from, so sessions from these two stores are read once more after the
+  upgrade.
+
+### What a host has to change
+
+- Read transcripts through `transcriptFileURL(for:)`. Anything that measures,
+  watches or versions `sourcePath` sees only a small metadata file for these
+  sessions.
+- Ask `supportsDeletion(for:)` per session instead of per provider.
+- A migrated desktop session appears under a new `source_path` while its old
+  one goes away: a cache keyed by path treats it as a removal and an addition.
+
 ## [0.16.1] - 2026-12-22
 
 The `0.16.0` tag was pushed onto the 0.15.0 commit by mistake and never

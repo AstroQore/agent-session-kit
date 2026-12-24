@@ -44,11 +44,12 @@ public enum JSONLLineScanner {
         // is safe and still O(n).
         var buffer: [UInt8] = []
         var lineStart = 0
+        var searched = 0
         do {
             while let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty {
                 buffer.append(contentsOf: chunk)
                 let end = buffer.count
-                var i = lineStart
+                var i = max(lineStart, searched)
                 while i < end {
                     if buffer[i] == 0x0A {
                         if i > lineStart, !body(Data(buffer[lineStart..<i])) {
@@ -58,8 +59,10 @@ public enum JSONLLineScanner {
                     }
                     i += 1
                 }
+                searched = end
                 if lineStart > chunkSize {
                     buffer.removeFirst(lineStart)
+                    searched -= lineStart
                     lineStart = 0
                 }
             }
@@ -123,6 +126,8 @@ public enum JSONLLineScanner {
                     if buffer[i] == 0x0A {
                         if skipping {
                             skipping = false
+                        } else if i - lineStart > maxLineBytes {
+                            oversized += 1
                         } else if i > lineStart, !body(Data(buffer[lineStart..<i])) {
                             return BoundedScan(opened: true, reachedEnd: false, bytesRead: total, oversizedLines: oversized)
                         }
@@ -148,7 +153,11 @@ public enum JSONLLineScanner {
             let probe = total < maxBytes ? nil : try handle.read(upToCount: 1)
             let atEnd = total < maxBytes || (probe?.isEmpty ?? true)
             if atEnd, !skipping, lineStart < buffer.count {
-                _ = body(Data(buffer[lineStart..<buffer.count]))
+                if buffer.count - lineStart > maxLineBytes {
+                    oversized += 1
+                } else {
+                    _ = body(Data(buffer[lineStart..<buffer.count]))
+                }
             }
             return BoundedScan(opened: true, reachedEnd: atEnd, bytesRead: total, oversizedLines: oversized)
         } catch {
